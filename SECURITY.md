@@ -21,7 +21,7 @@ Include the command or input, what ian did, and what you expected it to do.
 These are documented and are not treated as vulnerabilities.
 
 - The guard reads shell commands only, and it asks rather than blocks. MCP tool calls, CLIs it has no rule for (such as `kubectl`, `helm`, and `databricks`), `az rest`, and writes made inside a script get no prompt.
-- `gitlab_run.py` checks a script's syntax and gives it filtered modules, in the same process that holds `GITLAB_TOKEN`. That stops honest mistakes. It is not a sandbox, and it has not had an independent review.
+- `gitlab_run.py` checks a script before it runs, and runs it in a second process that has no `GITLAB_TOKEN`. The check is not a sandbox. One adversarial review found four ways past it; those are closed, and others may exist. A script that gets past the check cannot change what the runner sends or reports, but it runs as you: it can read files and run commands, and so could find the token elsewhere on the machine.
 - `check_shell.py` does not detect argument lists that run a shell (`["bash", "-c", cmd]`), `from os import *`, calls made through `getattr`, or `shell=True` passed through `**kwargs`.
 
 ## Response

@@ -3,12 +3,14 @@
 
 Every function here goes through `_get`, the only code that touches the network.
 `_get` sends GET and nothing else, refuses any path outside ALLOWED_PATHS, never
-follows a redirect, and takes the token from GITLAB_TOKEN. The host comes from the
-runner, not from the script.
+follows a redirect, and uses the token `_configure` read from GITLAB_TOKEN. The host
+comes from the runner, not from the script. `gitlab_run.py` calls these functions in
+its own process, on behalf of a script that runs in another one.
 
-A call that fails does not raise. It is recorded in the ledger, the function returns
-what it has, and the runner reports it and exits 3. Bad arguments, a refused path,
-a missing token, and the call cap do raise.
+A call that fails does not raise, whatever the failure: an HTTP error, a broken
+connection, a reply that is not JSON, or the call cap. It is recorded in the ledger,
+the function returns what it has, and the runner reports it and exits 3. Bad
+arguments and a refused path do raise.
 """
 from __future__ import annotations
 
@@ -35,10 +37,11 @@ SORTS = frozenset({"asc", "desc"})
 PAGE_SIZE = 100
 MAX_LIMIT = 5000
 TIMEOUT_SECONDS = 30
+TOKEN_FORMAT = re.compile(r"[\x21-\x7e]+")
 
 
 class GitLabReadError(Exception):
-    """The read cannot be attempted: bad host, refused path, missing token, or call cap."""
+    """The read cannot be attempted: bad host, bad or missing token, or a refused path."""
 
 
 class _CallFailed(Exception):
@@ -59,20 +62,36 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 _LEDGER = _Ledger()
-_CONFIG: Dict[str, Any] = {"host": None, "max_calls": 500}
+_CONFIG: Dict[str, Any] = {"host": None, "token": None, "max_calls": 500}
 
 
 def _parse_host(host: str) -> str:
-    parts = urllib.parse.urlsplit(host)
-    bare = parts.scheme == "https" and parts.hostname and "@" not in parts.netloc
-    if not bare or parts.path not in ("", "/") or parts.query or parts.fragment:
+    try:
+        parts = urllib.parse.urlsplit(host)
+        parts.port  # noqa: B018 - reading it is the check: urlsplit raises on a port that is not a number in range
+        bare = parts.scheme == "https" and parts.hostname and "@" not in parts.netloc
+        bare = bare and parts.path in ("", "/") and not parts.query and not parts.fragment
+    except ValueError:
+        bare = False
+    if not bare:
         raise GitLabReadError(f"host must look like https://gitlab.example.com, got {host!r}")
     return f"https://{parts.netloc}"
+
+
+def _parse_token(token: Optional[str]) -> str:
+    if not token:
+        raise GitLabReadError("GITLAB_TOKEN is not set")
+    if not TOKEN_FORMAT.fullmatch(token):
+        raise GitLabReadError(
+            "GITLAB_TOKEN holds a space, a line ending, or another character no header can carry: export it again"
+        )
+    return token
 
 
 def _configure(host: str, max_calls: int = 500) -> None:
     global _LEDGER
     _CONFIG["host"] = _parse_host(host)
+    _CONFIG["token"] = _parse_token(os.environ.get("GITLAB_TOKEN"))
     _CONFIG["max_calls"] = max_calls
     _LEDGER = _Ledger()
 
@@ -84,29 +103,28 @@ def _open(request: urllib.request.Request, timeout: int):
 def _get(path: str, params: Optional[Dict[str, Any]] = None) -> Tuple[Any, Dict[str, str]]:
     if not any(allowed.fullmatch(path) for allowed in ALLOWED_PATHS):
         raise GitLabReadError(f"path not allowed: {path}")
-    if _CONFIG["host"] is None:
+    if _CONFIG["host"] is None or _CONFIG["token"] is None:
         raise GitLabReadError("no host is set: run the script through gitlab_run.py --host")
-    token = os.environ.get("GITLAB_TOKEN")
-    if not token:
-        raise GitLabReadError("GITLAB_TOKEN is not set")
     if _LEDGER.calls >= _CONFIG["max_calls"]:
-        raise GitLabReadError(f"call cap of {_CONFIG['max_calls']} reached: narrow the script or raise --max-calls")
+        raise _CallFailed(f"call cap of {_CONFIG['max_calls']} reached: narrow the script or raise --max-calls")
     query = urllib.parse.urlencode(sorted((params or {}).items()))
     url = f"{_CONFIG['host']}/api/v4/{path}" + (f"?{query}" if query else "")
-    request = urllib.request.Request(url, method="GET", headers={"PRIVATE-TOKEN": token, "Accept": "application/json"})
     _LEDGER.calls += 1
     try:
+        request = urllib.request.Request(
+            url, method="GET", headers={"PRIVATE-TOKEN": _CONFIG["token"], "Accept": "application/json"}
+        )
         with _open(request, TIMEOUT_SECONDS) as response:
             body = response.read()
             headers = {key.lower(): value for key, value in response.headers.items()}
     except urllib.error.HTTPError as error:
         raise _CallFailed(f"HTTP {error.code}") from None
-    except OSError as error:
+    except Exception as error:  # noqa: BLE001 - any failure is a failed call, named by type: its text can hold the token
         raise _CallFailed(type(error).__name__) from None
     _LEDGER.fetched_bytes += len(body)
     try:
         return json.loads(body), headers
-    except ValueError:
+    except Exception:  # noqa: BLE001 - a reply nested too deep raises RecursionError, not ValueError
         raise _CallFailed("reply is not JSON") from None
 
 

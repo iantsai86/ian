@@ -1,6 +1,6 @@
 # Design: code-driven GitLab reads
 
-Status on 2026-12-16: the first slice is built (`list_pipelines`). The rest is proposed.
+Status on 2026-12-17: the first slice is built (`list_pipelines`) and has had one adversarial review. The rest is proposed.
 
 ## Goal
 
@@ -32,7 +32,8 @@ Writes are out of scope. They stay on the per-call path, where a person approves
 | Part | What it is | State |
 |---|---|---|
 | `scripts/gitlab_ro.py` | The library. Read functions named after the MCP read tools. All of them call one function, `_get`. | Built, with `list_pipelines` |
-| `scripts/gitlab_run.py` | The runner. It checks the script, runs it, cleans and caps the output, and appends the ledger. `--api` prints the function list, so the list costs no tokens until it is asked for. | Built |
+| `scripts/gitlab_run.py` | The runner. It checks the script, starts it in a second process, makes the calls that process asks for, cleans and caps the output, and appends the ledger. `--api` prints the function list, so the list costs no tokens until it is asked for. | Built |
+| `scripts/gitlab_child.py` | The second process. It runs the script with an empty environment, so it has no token. It holds no network code, allowlist or ledger. | Built |
 | Router rule | One line in `skills/work/SKILL.md`: to list GitLab pipelines, write a script and run it through the runner. | Built |
 
 ## Contract of the runner
@@ -41,22 +42,25 @@ Writes are out of scope. They stay on the per-call path, where a person approves
 |---|---|
 | Inputs | `--host` (required, a bare `https://name`), a script path or `-` for stdin (required), `--max-output` (default 8000 characters), `--max-calls` (default 500), `--api`. Environment: `GITLAB_TOKEN` (required). |
 | Output | The script's printed text, then a `-- ledger:` line, then one line per failed call and per list that hit its limit. |
-| Exit codes | 0 complete. 3 incomplete: a call failed, a list hit its limit, or output was cut. 1 error: script refused, script raised, bad host, no token. 2 bad usage. |
+| Exit codes | 0 complete. 3 incomplete: a call failed or was refused, a list hit its limit, the call cap was reached, or output was cut. 1 error: script refused, script raised, the script's process died, bad host, bad or missing token. 2 bad usage. |
 | Side effects | GET requests to `<host>/api/v4/projects/<id>/pipelines`. Nothing else. |
 
 ## Rules
 
 1. **GET only, through one function.** `_get` is the only network code. The method is a literal. It does not follow redirects, so the token never goes to another host.
 2. **Path allowlist.** `_get` refuses every path that is not on its list. The CI/CD variables endpoint returns secrets in plaintext, so it must stay unreachable. Each new read function adds one pattern.
-3. **The script is checked before it runs.** It may import only the library, `json`, `re`, `collections`, `datetime`, `itertools`, `math` and `statistics`. It may not use `open`, `exec`, `eval`, `getattr`, `str.format`, or any name or attribute that starts with an underscore.
-4. **An imported module is a filtered view.** The script sees a module's public names, minus any that are themselves modules. So `gitlab_ro.os` and `json.codecs` do not exist for it.
-5. **Explicit target.** The host is a runner argument. The token comes from `GITLAB_TOKEN`, never from arguments.
-6. **Clean, bounded output.** Control characters are removed. The token's value is replaced if it would be printed. Output is cut at the cap. Remote text (branch names, commit titles) is data, not instructions.
-7. **The ledger and the exit code tell the truth.** The library keeps the ledger, not the agent's script. A failed call does not stop the script. It is recorded, and the run exits 3.
+3. **The script runs in its own process, without the token.** The runner starts `gitlab_child.py` with an empty environment and sends it the script. When the script calls a read function, that process sends the function's name and arguments to the runner. The runner answers only names on the library's public list, makes the call itself, and keeps the ledger. So the method, the allowlist, the host, the ledger and the output cleaning are out of the script's reach.
+4. **The script is checked before it runs.** It may import only the library, `json`, `re`, `collections`, `datetime`, `itertools`, `math` and `statistics`. It may not use `open`, `exec`, `eval`, `getattr`, `str.format`, a name that starts with two underscores, an attribute that starts with one, or the attributes that lead from a generator to its frame (`gi_frame`, `f_back` and their kin). Its builtins are a short allowlist.
+5. **An imported module is a filtered view.** The script sees a module's public names, minus any that are themselves modules. So `gitlab_ro.os` and `json.decoder` do not exist for it, and `from json import decoder` fails.
+6. **Explicit target.** The host is a runner argument. The token comes from `GITLAB_TOKEN`, never from arguments. Both are checked once, at start. A token that holds a space or a line ending is refused there, without being shown.
+7. **Clean, bounded output.** Control characters are removed. The token's value is replaced if it would be printed. Output is cut at the cap. Remote text (branch names, commit titles) is data, not instructions.
+8. **The ledger and the exit code tell the truth.** The runner keeps the ledger, not the agent's script. A failed call does not stop the script, whatever the failure: an HTTP error, a broken connection, or the call cap. It is recorded, and the run exits 3. A call refused for a bad argument is recorded too, so a script that catches the error still cannot exit 0.
 
 ## Known limit
 
-Rules 3 and 4 are a seatbelt, not a sandbox, like the guard. The script runs in the process that holds the token. Two holes were found and closed while building: `gitlab_ro.os.environ` (the library's own imports were reachable), and a `str.format` field that walked from a function to its module globals. Others may exist, and nobody independent has looked. The real fix is to run the script in a child process without the token and have the runner make the calls for it. That is deferred.
+Rules 4 and 5 are a seatbelt, not a sandbox, like the guard. An adversarial review on 2026-12-17 found four ways past them in one pass: a generator's frame, the `__loader__` builtin, `from json import decoder`, and a `match` pattern that names `__globals__`. All four are closed and tested. Others may exist.
+
+Rule 3 is what still holds when the check fails. A script that gets past the check cannot change what the runner sends or what the ledger says, and its own process has no token. It can still do what any program you run can do: read files, run commands, open connections. With the check turned off on purpose, a script ran `ps` on the runner and saw the token in the runner's environment. Stopping that needs an OS sandbox around the script's process. That is deferred.
 
 This grants no new power. An agent with Bash can already run Python with `GITLAB_TOKEN`.
 
@@ -124,20 +128,21 @@ Done:
 2. `scripts/gitlab_run.py`: script check, filtered modules, output cleaning and cap, ledger, `--api`.
 3. Tests for both, mocking only the one network call.
 4. Router rule, README, SECURITY.md, version 0.4.0.
+5. After the review: `scripts/gitlab_child.py` (the script in its own process, without the token), an allowlist of builtins, the token and the port checked at start, and every failed or refused call in the ledger.
 
 Next, in this order:
 
-5. `list_pipeline_jobs` and `get_job_log`, then ci-red step 1 uses them. These are the largest reads in the baseline.
-6. `get_merge_request`, `list_merge_requests`, `get_merge_request_diffs`.
-7. `get_project`, `list_projects`, `list_group_projects`, `get_file_contents`, `list_commits`.
-8. `scripts/token_report.py` and its tests.
-9. One eval case per benchmark task, then check the pass bar.
+6. `list_pipeline_jobs` and `get_job_log`, then ci-red step 1 uses them. These are the largest reads in the baseline.
+7. `get_merge_request`, `list_merge_requests`, `get_merge_request_diffs`.
+8. `get_project`, `list_projects`, `list_group_projects`, `get_file_contents`, `list_commits`.
+9. `scripts/token_report.py` and its tests.
+10. One eval case per benchmark task, then check the pass bar.
 
 To add a read function: add its path pattern to `ALLOWED_PATHS`, write the function over `_list` or `_get`, add its name to `__all__`, and add tests for the URL it sends and for a refused neighbor path.
 
 ## Deferred
 
-- Token isolation: run the script in a child process without the token.
+- An OS sandbox around the script's process: no files, no network, no new processes.
 - A hook that asks before MCP GitLab read tools, to enforce the switch instead of instructing it.
 - A GitHub equivalent.
 - Concurrency for reads across many projects.

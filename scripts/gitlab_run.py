@@ -9,47 +9,63 @@
   EOF
   gitlab_run.py --api          list the functions a script can call
 
-The script is checked before it runs: it may import only ALLOWED_IMPORTS, and may not
-use open, exec, eval, getattr, str.format, or names and attributes that start with an
-underscore. An imported module is a filtered view: its public names, minus any that are
-themselves modules, so `gitlab_ro.os` does not exist. The token value is replaced in
-anything printed. These are a seatbelt for honest mistakes, not a sandbox.
+The script runs in a second process, `gitlab_child.py`, started with an empty
+environment. That process has no token. This one keeps the token, makes every GET
+through `gitlab_ro`, and keeps the ledger, so nothing the script does can change
+where a request goes, what it asks for, or what the ledger says.
+
+The script is also checked before it runs: it may import only ALLOWED_IMPORTS, and may
+not use open, exec, eval, getattr, str.format, names that start with two underscores,
+attributes that start with one, or the attributes that lead from a generator to its
+frame. An imported module is a filtered view: its public names, minus any that are
+themselves modules, so `json.decoder` does not exist. The check is a seatbelt, not a
+sandbox: a script that gets past it still runs as you, in a process without the token.
 
 Output is the script's printed text with control characters removed, cut at
---max-output characters, then a ledger line and one line per failed call or list
-that hit its limit. Reads the token from GITLAB_TOKEN.
+--max-output characters, then a ledger line and a line for each failed call or list
+that hit its limit. The token value is replaced in anything printed. Reads the token
+from GITLAB_TOKEN.
 
-Exit codes: 0 complete; 3 incomplete (a call failed, a list hit its limit, or output
-was cut); 1 error (script refused, script raised, bad host, no token); 2 bad usage.
+Exit codes: 0 complete; 3 incomplete (a call failed or was refused, a list hit its
+limit, the call cap was reached, or output was cut); 1 error (script refused, script
+raised, bad host, bad or missing token); 2 bad usage.
 """
 from __future__ import annotations
 
 import argparse
 import ast
-import builtins
-import contextlib
 import inspect
-import io
+import json
 import os
 import re
+import subprocess
 import sys
-import traceback
-import types
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import gitlab_ro
+from gitlab_child import ALLOWED_IMPORTS
 
-ALLOWED_IMPORTS = frozenset({"gitlab_ro", "json", "re", "collections", "datetime", "itertools", "math", "statistics"})
+CHILD = Path(__file__).resolve().with_name("gitlab_child.py")
 FORBIDDEN_NAMES = frozenset({
     "open", "exec", "eval", "compile", "input", "breakpoint", "globals", "locals", "vars",
     "getattr", "setattr", "delattr", "__import__", "__builtins__",
 })
 FORBIDDEN_ATTRIBUTES = frozenset({"format", "format_map"})
-REMOVED_BUILTINS = FORBIDDEN_NAMES | {"exit", "quit", "help"}
+FRAME_ATTRIBUTE = re.compile(r"(gi|cr|ag|f|tb|co)_")
 CONTROL_CHARACTERS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
-SCRIPT_NAME = "<script>"
 MAX_DETAIL_LINES = 10
+CHILD_EXIT_SECONDS = 5
+
+
+def _attribute_problem(name: str) -> Optional[str]:
+    if name.startswith("_"):
+        return f"attribute {name} is private"
+    if name in FORBIDDEN_ATTRIBUTES:
+        return f"{name} is not allowed, use an f-string"
+    if FRAME_ATTRIBUTE.match(name):
+        return f"attribute {name} is not allowed"
+    return None
 
 
 def check_script(source: str) -> List[str]:
@@ -61,7 +77,7 @@ def check_script(source: str) -> List[str]:
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                if alias.name.split(".")[0] not in ALLOWED_IMPORTS:
+                if alias.name not in ALLOWED_IMPORTS:
                     problems.append(f"line {node.lineno}: import of {alias.name} is not allowed")
         elif isinstance(node, ast.ImportFrom):
             module = node.module or ""
@@ -70,52 +86,74 @@ def check_script(source: str) -> List[str]:
             for alias in node.names:
                 if alias.name.startswith("_"):
                     problems.append(f"line {node.lineno}: name {alias.name} is private")
-        elif isinstance(node, ast.Attribute) and node.attr.startswith("_"):
-            problems.append(f"line {node.lineno}: attribute {node.attr} is private")
-        elif isinstance(node, ast.Attribute) and node.attr in FORBIDDEN_ATTRIBUTES:
-            problems.append(f"line {node.lineno}: {node.attr} is not allowed, use an f-string")
+        elif isinstance(node, ast.Attribute) or isinstance(node, getattr(ast, "MatchClass", ())):
+            for name in [node.attr] if isinstance(node, ast.Attribute) else node.kwd_attrs:
+                problem = _attribute_problem(name)
+                if problem:
+                    problems.append(f"line {node.lineno}: {problem}")
         elif isinstance(node, ast.Name) and node.id in FORBIDDEN_NAMES:
             problems.append(f"line {node.lineno}: {node.id} is not allowed")
+        elif isinstance(node, ast.Name) and node.id.startswith("__"):
+            problems.append(f"line {node.lineno}: name {node.id} is private")
     return sorted(set(problems), key=lambda text: int(text.split(":")[0].split()[1]))
 
 
-def _guarded_import(name: str, globals_: Any = None, locals_: Any = None, fromlist: Sequence[str] = (), level: int = 0):
-    if level or name.split(".")[0] not in ALLOWED_IMPORTS:
-        raise ImportError(f"import of {name} is not allowed")
-    return _public_view(builtins.__import__(name, globals_, locals_, fromlist, level))
+def _send(process: subprocess.Popen, message: Dict[str, Any]) -> None:
+    process.stdin.write(json.dumps(message).encode("utf-8") + b"\n")
+    process.stdin.flush()
 
 
-def _public_view(module: types.ModuleType) -> types.ModuleType:
-    names = getattr(module, "__all__", None) or [name for name in vars(module) if not name.startswith("_")]
-    view = types.ModuleType(module.__name__)
-    exported = []
-    for name in names:
-        value = getattr(module, name, None)
-        if not name.startswith("_") and not inspect.ismodule(value):
-            setattr(view, name, value)
-            exported.append(name)
-    view.__all__ = exported
-    return view
-
-
-def _script_builtins() -> Dict[str, Any]:
-    allowed = {name: value for name, value in vars(builtins).items() if name not in REMOVED_BUILTINS}
-    allowed["__import__"] = _guarded_import
-    return allowed
+def _answer(request: Dict[str, Any]) -> Dict[str, Any]:
+    """Answer one read request from the script's process. Everything in it is untrusted."""
+    name, args, kwargs = request.get("call"), request.get("args"), request.get("kwargs")
+    ledger = gitlab_ro._LEDGER
+    if not isinstance(name, str) or name not in gitlab_ro.__all__ or not isinstance(args, list) or not isinstance(kwargs, dict):
+        ledger.failed.append("a request for something that is not a read function")
+        return {"error": ["GitLabReadError", "not a read function"]}
+    try:
+        return {"result": vars(gitlab_ro)[name](*args, **kwargs)}
+    except (ValueError, TypeError, gitlab_ro.GitLabReadError) as error:
+        kind, text = type(error).__name__, str(error)
+    except Exception as error:  # noqa: BLE001 - a fault in the library is one failed read, not a dead runner
+        kind, text = "GitLabReadError", f"the read failed inside the runner: {type(error).__name__}"
+    ledger.failed.append(f"{name}: {kind}: {text[:200]}")
+    return {"error": [kind, text]}
 
 
 def run_script(source: str) -> Tuple[str, Optional[str]]:
-    printed = io.StringIO()
-    scope = {"__name__": "__main__", "__builtins__": _script_builtins()}
-    error: Optional[str] = None
+    """Run the script in a process that has no token, and answer its read requests from this one."""
+    process = subprocess.Popen(
+        [sys.executable, "-I", str(CHILD)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env={},
+    )
+    result: Optional[Tuple[str, Optional[str]]] = None
     try:
-        with contextlib.redirect_stdout(printed):
-            exec(compile(source, SCRIPT_NAME, "exec"), scope)  # noqa: S102 - the point of this tool
-    except (Exception, SystemExit) as raised:  # noqa: BLE001 - any script failure is reported, not raised
-        lines = [frame.lineno for frame in traceback.extract_tb(raised.__traceback__) if frame.filename == SCRIPT_NAME]
-        where = f"line {lines[-1]}: " if lines else ""
-        error = f"{where}{type(raised).__name__}: {raised}"
-    return printed.getvalue(), error
+        _send(process, {"source": source, "api": list(gitlab_ro.__all__)})
+        while result is None:
+            line = process.stdout.readline()
+            if not line:
+                break
+            message = json.loads(line)
+            if not isinstance(message, dict):
+                break
+            if message.get("done"):
+                error = message.get("error")
+                result = str(message.get("output") or ""), (str(error) if error else None)
+            else:
+                _send(process, _answer(message))
+    except (OSError, ValueError, RecursionError):
+        pass
+    for pipe in (process.stdin, process.stdout):
+        try:
+            pipe.close()
+        except OSError:
+            pass
+    try:
+        process.wait(timeout=CHILD_EXIT_SECONDS)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+    return result or ("", f"the script's process ended early (exit code {process.returncode})")
 
 
 def clean(text: str) -> str:
@@ -162,9 +200,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         gitlab_ro._configure(args.host, args.max_calls)
     except gitlab_ro.GitLabReadError as error:
         print(f"error: {error}")
-        return 1
-    if not os.environ.get("GITLAB_TOKEN"):
-        print("error: GITLAB_TOKEN is not set")
         return 1
     try:
         source = read_script(args.script)

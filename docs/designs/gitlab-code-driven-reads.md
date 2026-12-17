@@ -1,6 +1,6 @@
 # Design: code-driven GitLab reads
 
-Status on 2026-12-17: the first slice is built (`list_pipelines`) and has had one adversarial review. The rest is proposed.
+Status on 2026-12-17: three read functions are built (`list_pipelines`, `list_pipeline_jobs`, `get_job_log`). The first slice has had one adversarial review; the two newer functions have not. The rest is proposed.
 
 ## Goal
 
@@ -31,10 +31,10 @@ Writes are out of scope. They stay on the per-call path, where a person approves
 
 | Part | What it is | State |
 |---|---|---|
-| `scripts/gitlab_ro.py` | The library. Read functions named after the MCP read tools. All of them call one function, `_get`. | Built, with `list_pipelines` |
+| `scripts/gitlab_ro.py` | The library. Read functions named after the MCP read tools. All of them call one function, `_get`. | Built, with `list_pipelines`, `list_pipeline_jobs` and `get_job_log` |
 | `scripts/gitlab_run.py` | The runner. It checks the script, starts it in a second process, makes the calls that process asks for, cleans and caps the output, and appends the ledger. `--api` prints the function list, so the list costs no tokens until it is asked for. | Built |
 | `scripts/gitlab_child.py` | The second process. It runs the script with an empty environment, so it has no token. It holds no network code, allowlist or ledger. | Built |
-| Router rule | One line in `skills/work/SKILL.md`: to list GitLab pipelines, write a script and run it through the runner. | Built |
+| Router rule | One line in `skills/work/SKILL.md`: to list GitLab pipelines or a pipeline's jobs, or to read a job log, write a script and run it through the runner. | Built |
 
 ## Contract of the runner
 
@@ -43,7 +43,7 @@ Writes are out of scope. They stay on the per-call path, where a person approves
 | Inputs | `--host` (required, a bare `https://name`), a script path or `-` for stdin (required), `--max-output` (default 8000 characters), `--max-calls` (default 500), `--api`. Environment: `GITLAB_TOKEN` (required). |
 | Output | The script's printed text, then a `-- ledger:` line, then one line per failed call and per list that hit its limit. |
 | Exit codes | 0 complete. 3 incomplete: a call failed or was refused, a list hit its limit, the call cap was reached, or output was cut. 1 error: script refused, script raised, the script's process died, bad host, bad or missing token. 2 bad usage. |
-| Side effects | GET requests to `<host>/api/v4/projects/<id>/pipelines`. Nothing else. |
+| Side effects | GET requests to `<host>/api/v4/projects/<id>/pipelines`, `.../pipelines/<pipeline>/jobs` and `.../jobs/<job>/trace`. Nothing else. |
 
 ## Rules
 
@@ -98,8 +98,11 @@ Real runs against gitlab.com, one project:
 |---|---|---|---|
 | Failed pipelines since 2026-12-01 | 1 GET | 743 B | 142 B |
 | Status counts and every failed row among the latest 300 | 3 GET | 109.4 KB | 2.3 KB |
+| Two failed pipelines, their jobs, and the last error line of each failed job's log (2026-12-17) | 9 GET | 224.8 KB | 670 B |
 
 The second row is the case the design is for: 109 KB of replies stayed out of context. The same question through the MCP tool would take three calls and return more rows than were needed. That MCP run was not made, so there is no measured comparison yet.
+
+The third row is the ci-red question. Eight job rows were about 23 KB and each log about 44 KB. In the baseline, the MCP tools returned that kind of reply into context at about 32 KB per job list. Here the script kept the rows and logs and printed two error lines.
 
 ### How to compare before and after
 
@@ -129,14 +132,15 @@ Done:
 3. Tests for both, mocking only the one network call.
 4. Router rule, README, SECURITY.md, version 0.4.0.
 5. After the review: `scripts/gitlab_child.py` (the script in its own process, without the token), an allowlist of builtins, the token and the port checked at start, and every failed or refused call in the ledger.
+6. `list_pipeline_jobs` and `get_job_log`. A log is returned as text with colour codes removed, cut to its last `max_bytes` if it is longer. The script does the searching.
 
 Next, in this order:
 
-6. `list_pipeline_jobs` and `get_job_log`, then ci-red step 1 uses them. These are the largest reads in the baseline.
-7. `get_merge_request`, `list_merge_requests`, `get_merge_request_diffs`.
-8. `get_project`, `list_projects`, `list_group_projects`, `get_file_contents`, `list_commits`.
-9. `scripts/token_report.py` and its tests.
-10. One eval case per benchmark task, then check the pass bar.
+7. ci-red step 1 uses `list_pipeline_jobs` and `get_job_log`. These are the largest reads in the baseline.
+8. `get_merge_request`, `list_merge_requests`, `get_merge_request_diffs`.
+9. `get_project`, `list_projects`, `list_group_projects`, `get_file_contents`, `list_commits`.
+10. `scripts/token_report.py` and its tests.
+11. One eval case per benchmark task, then check the pass bar.
 
 To add a read function: add its path pattern to `ALLOWED_PATHS`, write the function over `_list` or `_get`, add its name to `__all__`, and add tests for the URL it sends and for a refused neighbor path.
 
@@ -151,4 +155,4 @@ To add a read function: add its path pattern to `ALLOWED_PATHS`, write the funct
 
 - Does the no-plugin arm of `claude plugin eval` have a GitLab MCP server to use? If not, the controlled comparison is two manual sessions measured with the history report.
 - Will the agent follow the router rule and stop calling the MCP read tools? Only an eval can say.
-- How should `get_job_log` find the first error? One log was measured (44,234 bytes, 383 lines). No extraction rule has been tried.
+- Does any GitLab instance serve job logs by redirecting to object storage? The library does not follow redirects, so there `get_job_log` would record `HTTP 302` as a failed call. gitlab.com answered directly.

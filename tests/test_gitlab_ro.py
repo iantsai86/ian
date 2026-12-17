@@ -1,4 +1,5 @@
 import http.client
+import io
 import json
 import urllib.error
 
@@ -11,14 +12,15 @@ HOST = "https://gitlab.example.com"
 
 class FakeResponse:
     def __init__(self, payload, headers=None, read_error=None):
-        self._body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+        body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+        self._stream = io.BytesIO(body)
         self.headers = headers or {}
         self._read_error = read_error
 
-    def read(self):
+    def read(self, size=-1):
         if self._read_error:
             raise self._read_error
-        return self._body
+        return self._stream.read(size)
 
     def __enter__(self):
         return self
@@ -87,6 +89,16 @@ def test_project_path_is_url_encoded(gitlab):
     "projects/../pipelines",
     "projects/42/pipelines?x=1",
     "personal_access_tokens",
+    "projects/42/pipelines/x/jobs",
+    "projects/42/pipelines/9/jobs/1",
+    "projects/42/pipelines/9/variables",
+    "projects/42/jobs/9",
+    "projects/42/jobs/9/retry",
+    "projects/42/jobs/9/play",
+    "projects/42/jobs/9/erase",
+    "projects/42/jobs/9/artifacts",
+    "projects/42/jobs/9/trace/x",
+    "projects/42/jobs/x/trace",
 ])
 def test_get_refuses_paths_outside_the_allowlist_without_calling(gitlab, path):
     fake = gitlab()
@@ -221,3 +233,111 @@ def test_configure_resets_the_ledger(gitlab):
     gitlab_ro._configure(HOST)
 
     assert (gitlab_ro._LEDGER.calls, gitlab_ro._LEDGER.failed, gitlab_ro._LEDGER.fetched_bytes) == (0, [], 0)
+
+
+def test_list_pipeline_jobs_sends_one_get_with_its_filters(gitlab):
+    fake = gitlab(FakeResponse([{"id": 9, "name": "build", "status": "failed"}]))
+
+    rows = gitlab_ro.list_pipeline_jobs("group/project", 7, scope=["failed", "canceled"], include_retried=True)
+
+    assert rows == [{"id": 9, "name": "build", "status": "failed"}]
+    request = fake.requests[0]
+    assert request.get_method() == "GET"
+    assert request.full_url == (
+        f"{HOST}/api/v4/projects/group%2Fproject/pipelines/7/jobs"
+        "?include_retried=true&page=1&per_page=100&scope%5B%5D=failed&scope%5B%5D=canceled"
+    )
+
+
+def test_list_pipeline_jobs_takes_one_scope_as_text_and_pages_like_any_list(gitlab):
+    fake = gitlab(
+        FakeResponse([{"id": n} for n in range(100)], {"X-Next-Page": "2"}),
+        FakeResponse([{"id": 100}], {"X-Next-Page": ""}),
+    )
+
+    rows = gitlab_ro.list_pipeline_jobs(42, 7, scope="failed", limit=500)
+
+    assert len(rows) == 101
+    assert fake.requests[1].full_url == f"{HOST}/api/v4/projects/42/pipelines/7/jobs?page=2&per_page=100&scope%5B%5D=failed"
+    assert gitlab_ro._LEDGER.cut_short == []
+
+
+@pytest.mark.parametrize("args, kwargs", [
+    ((42, "7"), {}),
+    ((42, 0), {}),
+    ((42, True), {}),
+    ((42, 7), {"scope": "exploded"}),
+    ((42, 7), {"scope": []}),
+    ((42, 7), {"scope": ["failed", 3]}),
+    ((42, 7), {"include_retried": "yes"}),
+    ((42, 7), {"limit": 0}),
+])
+def test_list_pipeline_jobs_rejects_bad_arguments_before_any_call(gitlab, args, kwargs):
+    fake = gitlab()
+
+    with pytest.raises(ValueError):
+        gitlab_ro.list_pipeline_jobs(*args, **kwargs)
+
+    assert fake.requests == []
+
+
+def test_get_job_log_returns_the_text_without_colour_codes(gitlab):
+    raw = b"\x1b[0KRunning with gitlab-runner\n\x1b[31;1mERROR: Job failed: exit code 1\x1b[0;m\n"
+    fake = gitlab(FakeResponse(raw))
+
+    text = gitlab_ro.get_job_log(42, 9)
+
+    assert text == "Running with gitlab-runner\nERROR: Job failed: exit code 1\n"
+    request = fake.requests[0]
+    assert request.get_method() == "GET"
+    assert request.full_url == f"{HOST}/api/v4/projects/42/jobs/9/trace"
+    assert (gitlab_ro._LEDGER.calls, gitlab_ro._LEDGER.fetched_bytes) == (1, len(raw))
+    assert (gitlab_ro._LEDGER.failed, gitlab_ro._LEDGER.cut_short) == ([], [])
+
+
+def test_get_job_log_keeps_the_end_of_a_long_log_and_records_the_cut(gitlab):
+    raw = b"".join(b"line %05d\n" % n for n in range(30000))
+    gitlab(FakeResponse(raw))
+
+    text = gitlab_ro.get_job_log(42, 9, max_bytes=1000)
+
+    assert text == raw[-1000:].decode()
+    assert text.endswith("line 29999\n")
+    assert gitlab_ro._LEDGER.fetched_bytes == len(raw)
+    assert gitlab_ro._LEDGER.cut_short == ["projects/42/jobs/9/trace: kept the last 1000 bytes of a longer log"]
+
+
+def test_get_job_log_of_exactly_max_bytes_is_not_cut(gitlab):
+    gitlab(FakeResponse(b"x" * 1000))
+
+    assert len(gitlab_ro.get_job_log(42, 9, max_bytes=1000)) == 1000
+    assert gitlab_ro._LEDGER.cut_short == []
+
+
+def test_get_job_log_that_fails_returns_nothing_and_is_recorded(gitlab):
+    gitlab(http_error(404))
+
+    assert gitlab_ro.get_job_log(42, 9) == ""
+    assert gitlab_ro._LEDGER.failed == ["projects/42/jobs/9/trace: HTTP 404"]
+
+
+def test_get_job_log_replaces_bytes_that_are_not_text(gitlab):
+    gitlab(FakeResponse(b"ok \xff\xfe end\n"))
+
+    assert gitlab_ro.get_job_log(42, 9) == "ok \ufffd\ufffd end\n"
+
+
+@pytest.mark.parametrize("args, kwargs", [
+    ((42, "9"), {}),
+    ((42, -1), {}),
+    ((42, 9), {"max_bytes": 0}),
+    ((42, 9), {"max_bytes": 20_000_001}),
+    ((42, 9), {"max_bytes": "all"}),
+])
+def test_get_job_log_rejects_bad_arguments_before_any_call(gitlab, args, kwargs):
+    fake = gitlab()
+
+    with pytest.raises(ValueError):
+        gitlab_ro.get_job_log(*args, **kwargs)
+
+    assert fake.requests == []

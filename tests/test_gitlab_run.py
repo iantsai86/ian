@@ -1,4 +1,5 @@
 import http.client
+import io
 import json
 import sys
 import urllib.error
@@ -13,11 +14,11 @@ HOST = "https://gitlab.example.com"
 
 class FakeResponse:
     def __init__(self, payload, headers=None):
-        self._body = json.dumps(payload).encode()
+        self._stream = io.BytesIO(payload if isinstance(payload, bytes) else json.dumps(payload).encode())
         self.headers = headers or {}
 
-    def read(self):
-        return self._body
+    def read(self, size=-1):
+        return self._stream.read(size)
 
     def __enter__(self):
         return self
@@ -309,4 +310,39 @@ def test_api_lists_the_read_functions(capsys):
 
     out = capsys.readouterr().out
     assert "list_pipelines(project, *, status=None" in out
+    assert "list_pipeline_jobs(project, pipeline_id, *, scope=None" in out
+    assert "get_job_log(project, job_id, *, max_bytes=1000000)" in out
     assert "_get" not in out
+
+
+def test_a_script_can_go_from_a_pipeline_to_the_failing_line_of_a_job_log(run):
+    source = """
+from gitlab_ro import list_pipeline_jobs, get_job_log
+for job in list_pipeline_jobs(42, 7, scope="failed"):
+    errors = [line for line in get_job_log(42, job["id"]).splitlines() if "ERROR" in line]
+    print(job["name"], errors[-1])
+"""
+    jobs = FakeResponse([{"id": 9, "name": "build", "status": "failed", "pipeline": {"id": 7}}])
+    log = FakeResponse(b"\x1b[0Kstep one\n" * 2000 + b"\x1b[31;1mERROR: Job failed: exit code 1\x1b[0;m\n")
+
+    code, out, requests = run(source, jobs, log)
+
+    assert code == 0
+    assert out.splitlines()[0] == "build ERROR: Job failed: exit code 1"
+    assert "-- ledger: 2 GET, 0 failed, 0 lists cut short" in out
+    assert [request.full_url.split("/api/v4/")[1] for request in requests] == [
+        "projects/42/pipelines/7/jobs?page=1&per_page=100&scope%5B%5D=failed",
+        "projects/42/jobs/9/trace",
+    ]
+    assert {request.get_method() for request in requests} == {"GET"}
+
+
+def test_a_job_log_that_fails_or_is_cut_exits_3(run):
+    source = "from gitlab_ro import get_job_log\nprint(len(get_job_log(42, 9)), len(get_job_log(42, 10, max_bytes=5)))\n"
+
+    code, out, _ = run(source, urllib.error.HTTPError(HOST, 404, "Not Found", {}, None), FakeResponse(b"0123456789"))
+
+    assert code == 3
+    assert out.splitlines()[0] == "0 5"
+    assert "-- failed: projects/42/jobs/9/trace: HTTP 404" in out
+    assert "-- cut short: projects/42/jobs/10/trace: kept the last 5 bytes of a longer log" in out

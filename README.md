@@ -61,7 +61,7 @@ EOF
 -- ledger: 1 GET, 0 failed, 0 lists cut short, fetched 743 B, printed 108 B of 8.0 KB cap
 ```
 
-The library covers `list_pipelines` so far. It needs `GITLAB_TOKEN` and sends only GET requests. The script runs in its own process, which does not get the token. The [design](docs/designs/gitlab-code-driven-reads.md) has the rules, the measurements, and what comes next.
+The library covers `list_pipelines`, `list_pipeline_jobs` and `get_job_log` so far. It needs `GITLAB_TOKEN` and sends only GET requests. The script runs in its own process, which does not get the token. The [design](docs/designs/gitlab-code-driven-reads.md) has the rules, the measurements, and what comes next.
 
 ## Playbooks
 

@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 import gitlab_run
-from gitlab_fakes import ESCAPE, HOST, FakeResponse
+from gitlab_fakes import ESCAPE, HOST, FakeResponse, needs_sandbox
 
 
 @pytest.fixture
@@ -99,13 +99,27 @@ def is_running(pid):
     return bool(state) and not state.startswith("Z")
 
 
+SCRIPTS = str(Path(gitlab_run.__file__).parent)
+AS_A_PLAIN_PROCESS = (
+    "import sys, gitlab_run, gitlab_sandbox; "
+    "gitlab_sandbox.contained = lambda arguments, readable: [sys.executable, *arguments]; "
+    "sys.exit(gitlab_run.main(sys.argv[1:]))"
+)
+RUNNERS = {
+    "plain process": [sys.executable, "-c", AS_A_PLAIN_PROCESS],
+    "sandbox": [sys.executable, str(Path(gitlab_run.__file__))],
+}
+
+
 @pytest.mark.parametrize("name", ["SIGTERM", "SIGINT", "SIGKILL"])
-def test_a_runner_that_is_stopped_does_not_leave_the_script_process_running(tmp_path, name):
+@pytest.mark.parametrize("runs_in", ["plain process", pytest.param("sandbox", marks=needs_sandbox)])
+def test_a_runner_that_is_stopped_does_not_leave_the_script_process_running(tmp_path, runs_in, name):
     script = tmp_path / "spin.py"
     script.write_text("count = 0\nwhile True:\n    count += 1\n", encoding="utf-8")
     runner = subprocess.Popen(
-        [sys.executable, str(Path(gitlab_run.__file__)), "--host", HOST, str(script)],
-        env={"PATH": "/usr/bin:/bin", "GITLAB_TOKEN": "test-token"}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        [*RUNNERS[runs_in], "--host", HOST, str(script)],
+        env={"PATH": "/usr/bin:/bin", "GITLAB_TOKEN": "test-token", "PYTHONPATH": SCRIPTS},
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     child = None
     try:

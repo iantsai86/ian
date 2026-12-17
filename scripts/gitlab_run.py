@@ -22,8 +22,13 @@ names, minus any that are themselves modules, so `json.decoder` does not exist.
 
 The check is a seatbelt, not a boundary. It catches a script that does one of these
 things by mistake and says so before anything runs. Reviews keep finding ways past it,
-so nothing above relies on it: a script that gets past it still runs as you, in a
-process without the token, and still cannot change what this process sends or reports.
+so nothing above relies on it: a script that gets past it is still in a process
+without the token, and still cannot change what this process sends or reports.
+
+What contains such a script is the operating system. The script's process is started
+inside a sandbox (`gitlab_sandbox.py`: sandbox-exec on macOS, bubblewrap on Linux),
+where it cannot read your files, write, use the network or see other processes. On a
+machine with no working sandbox the script is not run at all, and no flag changes that.
 
 Output is the script's printed text with control characters removed, cut at
 --max-output characters, then a ledger line and a line for each failed call or list
@@ -32,8 +37,8 @@ from GITLAB_TOKEN.
 
 Exit codes: 0 complete; 3 incomplete (a call failed or was refused, a list hit its
 limit, the call cap was reached, or output was cut); 1 error (script refused, script
-raised, the script's process died, the script file cannot be read, bad host, bad or
-missing token); 2 bad usage.
+raised, the script's process died, no OS sandbox on this machine, the script file
+cannot be read, bad host, bad or missing token); 2 bad usage.
 """
 from __future__ import annotations
 
@@ -49,6 +54,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import gitlab_ro
+import gitlab_sandbox
 from gitlab_child import ALLOWED_IMPORTS, receive, send
 
 CHILD = Path(__file__).resolve().with_name("gitlab_child.py")
@@ -270,7 +276,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         for line in _details("refused", problems):
             print(line)
         return 1
-    command = [sys.executable, "-I", str(CHILD)]
+    try:
+        command = gitlab_sandbox.contained(["-I", str(CHILD)], readable=[str(CHILD)])
+    except gitlab_sandbox.NoSandboxError as error:
+        print(f"error: no OS sandbox to run the script in ({error}): nothing was executed")
+        return 1
     return report(run_script(source, command, ledger), ledger, args.max_output)
 
 

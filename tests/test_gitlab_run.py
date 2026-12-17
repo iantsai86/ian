@@ -1,6 +1,7 @@
 import http.client
 import json
 import socket
+import subprocess
 import sys
 import threading
 import urllib.error
@@ -10,6 +11,7 @@ import pytest
 
 import gitlab_ro
 import gitlab_run
+import gitlab_sandbox
 from gitlab_fakes import HOST, FakeResponse, http_error
 
 
@@ -397,6 +399,44 @@ def test_a_job_log_cut_off_in_transit_is_not_a_complete_answer(run, arrived, cod
     assert ledger in out
     assert exit_code == code
     assert ("-- failed: projects/42/jobs/9/trace: the reply stopped early, 260000 of 1000000 bytes arrived" in out) == (code == 3)
+
+
+def test_without_a_sandbox_the_script_is_not_run(run, monkeypatch):
+    def no_sandbox(arguments, readable):
+        raise gitlab_sandbox.NoSandboxError("bwrap is not installed")
+
+    started = []
+    monkeypatch.setattr(gitlab_sandbox, "contained", no_sandbox)
+    monkeypatch.setattr(gitlab_run.subprocess, "Popen", lambda *args, **kwargs: started.append(args))
+
+    code, out, requests = run(LIST_FAILED, FakeResponse([{"id": 7, "ref": "main"}]), sandbox=True)
+
+    assert out == "error: no OS sandbox to run the script in (bwrap is not installed): nothing was executed\n"
+    assert code == 1
+    assert started == [] and requests == []
+
+
+def test_the_script_runs_with_exactly_the_command_the_sandbox_gave(run, monkeypatch):
+    asked, started = [], []
+    real_popen = subprocess.Popen
+
+    def sandbox(arguments, readable):
+        asked.append((list(arguments), list(readable)))
+        return [sys.executable, "-B", *arguments]
+
+    def popen(command, **kwargs):
+        started.append(list(command))
+        return real_popen(command, **kwargs)
+
+    monkeypatch.setattr(gitlab_sandbox, "contained", sandbox)
+    monkeypatch.setattr(gitlab_run.subprocess, "Popen", popen)
+
+    code, out, _ = run(LIST_FAILED, FakeResponse([{"id": 7, "ref": "main"}]), sandbox=True)
+
+    child = str(gitlab_run.CHILD)
+    assert asked == [(["-I", child], [child])]
+    assert len(started) == 1 and started[0][:-1] == [sys.executable, "-B", "-I", child]
+    assert out.splitlines()[0] == "7 main" and code == 0
 
 
 def test_more_refusals_than_fit_are_counted_not_dropped(run):

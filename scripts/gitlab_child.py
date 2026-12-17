@@ -12,7 +12,8 @@ ends, for any reason, that pipe closes and this process exits, so a stopped runn
 does not leave a script running.
 
 The script gets a short list of builtins and filtered views of the allowed modules.
-That is a seatbelt. What a script cannot reach from here is what the design relies on.
+That is a seatbelt. What a script cannot reach from here is what the design relies on:
+this process has no token, and the runner only ever starts it inside an OS sandbox.
 """
 from __future__ import annotations
 

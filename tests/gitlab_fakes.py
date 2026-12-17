@@ -6,6 +6,10 @@ import io
 import json
 import urllib.error
 
+import pytest
+
+import gitlab_sandbox
+
 HOST = "https://gitlab.example.com"
 ESCAPE = """
 def find(name):
@@ -53,3 +57,14 @@ class FakeGitLab:
 
 def http_error(code):
     return urllib.error.HTTPError(HOST, code, "error", {}, None)
+
+
+def _sandbox_works_here():
+    try:
+        gitlab_sandbox.contained(["-c", "pass"], [])
+    except gitlab_sandbox.NoSandboxError:
+        return False
+    return True
+
+
+needs_sandbox = pytest.mark.skipif(not _sandbox_works_here(), reason="no working OS sandbox on this machine")

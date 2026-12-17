@@ -3,9 +3,12 @@
 
 Every function here goes through `_get`, the only code that touches the network.
 `_get` sends GET and nothing else, refuses any path outside ALLOWED_PATHS, never
-follows a redirect, and uses the token `_configure` read from GITLAB_TOKEN. The host
+follows a redirect, and uses the token `configure` read from GITLAB_TOKEN. The host
 comes from the runner, not from the script. `gitlab_run.py` calls these functions in
 its own process, on behalf of a script that runs in another one.
+
+The names in `__all__` are what a script can call. `configure`, `redact` and `Ledger`
+are for the runner.
 
 A call that fails does not raise, whatever the failure: an HTTP error, a broken
 connection, a reply that is not JSON, or the call cap. It is recorded in the ledger,
@@ -20,6 +23,7 @@ import re
 import urllib.error
 import urllib.parse
 import urllib.request
+from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
 __all__ = ["list_pipelines", "list_pipeline_jobs", "get_job_log"]
@@ -55,16 +59,27 @@ class GitLabReadError(Exception):
     """The read cannot be attempted: bad host, bad or missing token, or a refused path."""
 
 
-class _CallFailed(Exception):
-    pass
+class _CallError(Exception):
+    def __init__(self, reason: str, partial: bytes = b"") -> None:
+        super().__init__(reason)
+        self.partial = partial
 
 
-class _Ledger:
-    def __init__(self) -> None:
-        self.calls = 0
-        self.fetched_bytes = 0
-        self.failed: List[str] = []
-        self.cut_short: List[str] = []
+@dataclass
+class Ledger:
+    """What one run asked GitLab for, and every reason its answer is incomplete."""
+
+    calls: int = 0
+    fetched_bytes: int = 0
+    failed: List[str] = field(default_factory=list)
+    cut_short: List[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class _Target:
+    host: str
+    token: str
+    max_calls: int
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -72,8 +87,8 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-_LEDGER = _Ledger()
-_CONFIG: Dict[str, Any] = {"host": None, "token": None, "max_calls": 500}
+_LEDGER = Ledger()
+_TARGET: Optional[_Target] = None
 
 
 def _parse_host(host: str) -> str:
@@ -99,12 +114,17 @@ def _parse_token(token: Optional[str]) -> str:
     return token
 
 
-def _configure(host: str, max_calls: int = 500) -> None:
-    global _LEDGER
-    _CONFIG["host"] = _parse_host(host)
-    _CONFIG["token"] = _parse_token(os.environ.get("GITLAB_TOKEN"))
-    _CONFIG["max_calls"] = max_calls
-    _LEDGER = _Ledger()
+def configure(host: str, max_calls: int = 500) -> Ledger:
+    """Set where reads go and start a new ledger. The token is read here, once, from GITLAB_TOKEN."""
+    global _TARGET, _LEDGER
+    _TARGET = _Target(_parse_host(host), _parse_token(os.environ.get("GITLAB_TOKEN")), max_calls)
+    _LEDGER = Ledger()
+    return _LEDGER
+
+
+def redact(text: str) -> str:
+    """The text with the token's value replaced, so that it is never printed."""
+    return text.replace(_TARGET.token, "[GITLAB_TOKEN]") if _TARGET else text
 
 
 def _open(request: urllib.request.Request, timeout: int):
@@ -129,25 +149,28 @@ def _get(path: str, params: Optional[Dict[str, Any]] = None, keep_last: Optional
     """Send one GET. Returns the body (its last `keep_last` bytes, if given), the headers, and the reply's full size."""
     if not any(allowed.fullmatch(path) for allowed in ALLOWED_PATHS):
         raise GitLabReadError(f"path not allowed: {path}")
-    if _CONFIG["host"] is None or _CONFIG["token"] is None:
+    if _TARGET is None:
         raise GitLabReadError("no host is set: run the script through gitlab_run.py --host")
-    if _LEDGER.calls >= _CONFIG["max_calls"]:
-        raise _CallFailed(f"call cap of {_CONFIG['max_calls']} reached: narrow the script or raise --max-calls")
+    if _LEDGER.calls >= _TARGET.max_calls:
+        raise _CallError(f"call cap of {_TARGET.max_calls} reached: narrow the script or raise --max-calls")
     query = urllib.parse.urlencode(sorted((params or {}).items()), doseq=True)
-    url = f"{_CONFIG['host']}/api/v4/{path}" + (f"?{query}" if query else "")
+    url = f"{_TARGET.host}/api/v4/{path}" + (f"?{query}" if query else "")
     _LEDGER.calls += 1
     try:
         request = urllib.request.Request(
-            url, method="GET", headers={"PRIVATE-TOKEN": _CONFIG["token"], "Accept": "application/json"}
+            url, method="GET", headers={"PRIVATE-TOKEN": _TARGET.token, "Accept": "application/json"}
         )
         with _open(request, TIMEOUT_SECONDS) as response:
             body, total = _read(response, keep_last)
             headers = {key.lower(): value for key, value in response.headers.items()}
     except urllib.error.HTTPError as error:
-        raise _CallFailed(f"HTTP {error.code}") from None
+        raise _CallError(f"HTTP {error.code}") from None
     except Exception as error:  # noqa: BLE001 - any failure is a failed call, named by type: its text can hold the token
-        raise _CallFailed(type(error).__name__) from None
+        raise _CallError(type(error).__name__) from None
     _LEDGER.fetched_bytes += total
+    expected = headers.get("content-length", "")
+    if expected.isdigit() and total < int(expected):
+        raise _CallError(f"the reply stopped early, {total} of {expected} bytes arrived", body)
     return body, headers, total
 
 
@@ -156,7 +179,7 @@ def _get_json(path: str, params: Dict[str, Any]) -> Tuple[Any, Dict[str, str]]:
     try:
         return json.loads(body), headers
     except Exception:  # noqa: BLE001 - a reply nested too deep raises RecursionError, not ValueError
-        raise _CallFailed("reply is not JSON") from None
+        raise _CallError("reply is not JSON") from None
 
 
 def _project_path(project: Any, tail: str) -> str:
@@ -165,9 +188,10 @@ def _project_path(project: Any, tail: str) -> str:
     return f"projects/{urllib.parse.quote(str(project), safe='')}/{tail}"
 
 
-def _positive(name: str, value: Any) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        raise ValueError(f"{name} must be a positive whole number, got {value!r}")
+def _whole_number(name: str, value: Any, most: Optional[int] = None) -> int:
+    allowed = "a positive whole number" if most is None else f"a whole number from 1 to {most}"
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1 or (most is not None and value > most):
+        raise ValueError(f"{name} must be {allowed}, got {value!r}")
     return value
 
 
@@ -176,9 +200,19 @@ def _choice(name: str, value: Optional[str], allowed: frozenset) -> None:
         raise ValueError(f"{name} must be one of {sorted(allowed)}, got {value!r}")
 
 
+def _job_scopes(scope: Any) -> Optional[List[str]]:
+    if scope is None:
+        return None
+    scopes = [scope] if isinstance(scope, str) else scope
+    if not isinstance(scopes, (list, tuple)) or not scopes or not all(isinstance(one, str) for one in scopes):
+        raise ValueError(f"scope must be a job status or a list of them, got {scope!r}")
+    for one in scopes:
+        _choice("scope", one, JOB_STATUSES)
+    return list(scopes)
+
+
 def _list(path: str, filters: Dict[str, Any], limit: int) -> List[Dict[str, Any]]:
-    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_LIMIT:
-        raise ValueError(f"limit must be a whole number from 1 to {MAX_LIMIT}, got {limit!r}")
+    _whole_number("limit", limit, MAX_LIMIT)
     params = {key: value for key, value in filters.items() if value is not None}
     params["per_page"] = min(limit, PAGE_SIZE)
     rows: List[Dict[str, Any]] = []
@@ -186,7 +220,7 @@ def _list(path: str, filters: Dict[str, Any], limit: int) -> List[Dict[str, Any]
     while True:
         try:
             data, headers = _get_json(path, {**params, "page": page})
-        except _CallFailed as failure:
+        except _CallError as failure:
             _LEDGER.failed.append(f"{path}: {failure}")
             return rows
         if not isinstance(data, list):
@@ -227,38 +261,38 @@ def list_pipeline_jobs(project, pipeline_id, *, scope=None, include_retried=None
 
     scope is one job status or a list of them, for example "failed" or
     ["failed", "canceled"]. include_retried=True adds the jobs that were retried.
-    Each row has id, name, stage, status, failure_reason, allow_failure, ref,
-    duration, started_at, finished_at and web_url, and nested pipeline, commit,
-    user and runner. A row is about 3 KB, so print only the fields you need.
+    Each row has id, name, stage, status, allow_failure, ref, duration,
+    started_at, finished_at and web_url, and nested pipeline, commit, user and
+    runner. Only a failed job has failure_reason, so read it with
+    row.get("failure_reason"). runner, duration and started_at are None on a job
+    that never ran. A row is about 3 KB, so print only the fields you need.
     """
-    scopes = [scope] if isinstance(scope, str) else scope
-    if scopes is not None:
-        if not isinstance(scopes, (list, tuple)) or not scopes or not all(isinstance(one, str) for one in scopes):
-            raise ValueError(f"scope must be a job status or a list of them, got {scope!r}")
-        for one in scopes:
-            _choice("scope", one, JOB_STATUSES)
     if include_retried is not None and not isinstance(include_retried, bool):
         raise ValueError(f"include_retried must be True or False, got {include_retried!r}")
-    filters = {"scope[]": scopes, "include_retried": None if include_retried is None else str(include_retried).lower()}
-    return _list(_project_path(project, f"pipelines/{_positive('pipeline_id', pipeline_id)}/jobs"), filters, limit)
+    filters = {
+        "scope[]": _job_scopes(scope),
+        "include_retried": None if include_retried is None else str(include_retried).lower(),
+    }
+    path = _project_path(project, f"pipelines/{_whole_number('pipeline_id', pipeline_id)}/jobs")
+    return _list(path, filters, limit)
 
 
 def get_job_log(project, job_id, *, max_bytes=DEFAULT_LOG_BYTES):
     """The log of one job, as text, with terminal colour codes removed.
 
     job_id is the id of a row from list_pipeline_jobs. A log longer than max_bytes
-    is cut to its last max_bytes bytes, and the cut is recorded. A job with no log
-    gives "" and a failed call. Search the text in the script and print only the
-    lines you need.
+    is cut to its last max_bytes bytes, and the cut is recorded. A job with no log,
+    such as a skipped or manual one, gives "" and that is not a failure. A log that
+    stops arriving part way gives the part that came, and a failed call. Search the
+    text in the script and print only the lines you need.
     """
-    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or not 1 <= max_bytes <= MAX_LOG_BYTES:
-        raise ValueError(f"max_bytes must be a whole number from 1 to {MAX_LOG_BYTES}, got {max_bytes!r}")
-    path = _project_path(project, f"jobs/{_positive('job_id', job_id)}/trace")
+    _whole_number("max_bytes", max_bytes, MAX_LOG_BYTES)
+    path = _project_path(project, f"jobs/{_whole_number('job_id', job_id)}/trace")
     try:
         body, _, total = _get(path, keep_last=max_bytes)
-    except _CallFailed as failure:
+    except _CallError as failure:
         _LEDGER.failed.append(f"{path}: {failure}")
-        return ""
+        body, total = failure.partial, len(failure.partial)
     if total > len(body):
         _LEDGER.cut_short.append(f"{path}: kept the last {max_bytes} bytes of a longer log")
     return ANSI_CODES.sub("", body.decode("utf-8", "replace"))

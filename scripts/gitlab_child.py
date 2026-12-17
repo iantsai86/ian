@@ -7,6 +7,10 @@ the runner. The runner sends the script on stdin. Each read function the script
 calls becomes one request line on stdout, and the runner's answer comes back on
 stdin. The last line sent is the script's printed text and its error, if any.
 
+The runner also passes the read end of a pipe it never writes to. When the runner
+ends, for any reason, that pipe closes and this process exits, so a stopped runner
+does not leave a script running.
+
 The script gets a short list of builtins and filtered views of the allowed modules.
 That is a seatbelt. What a script cannot reach from here is what the design relies on.
 """
@@ -17,7 +21,9 @@ import contextlib
 import inspect
 import io
 import json
+import os
 import sys
+import threading
 import traceback
 import types
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -37,22 +43,32 @@ class GitLabReadError(Exception):
     """The runner refused the read: a path outside the allowlist, or a request it does not know."""
 
 
-def _send(channel, message: Dict[str, Any]) -> None:
+def send(channel, message: Dict[str, Any]) -> None:
+    """Write one message as one line of JSON. Both processes speak this, in both directions."""
     channel.write(json.dumps(message).encode("utf-8") + b"\n")
     channel.flush()
 
 
-def _receive(channel) -> Dict[str, Any]:
+def receive(channel) -> Any:
+    """Read one message, or None when the other process has closed the channel."""
     line = channel.readline()
-    if not line:
+    return json.loads(line) if line else None
+
+
+def _from_runner(answers) -> Dict[str, Any]:
+    message = receive(answers)
+    if message is None:
         raise SystemExit(1)
-    return json.loads(line)
+    return message
 
 
 def _remote(name: str, requests, answers):
     def read(*args, **kwargs):
-        _send(requests, {"call": name, "args": args, "kwargs": kwargs})
-        answer = _receive(answers)
+        try:
+            send(requests, {"call": name, "args": args, "kwargs": kwargs})
+        except (TypeError, ValueError, RecursionError):
+            send(requests, {"call": name})
+        answer = _from_runner(answers)
         if "error" in answer:
             kind, text = answer["error"]
             raise RAISED_BY_NAME.get(kind, GitLabReadError)(text)
@@ -71,7 +87,7 @@ def _library(names: Sequence[str], requests, answers) -> types.ModuleType:
 
 
 def _public_view(module: types.ModuleType) -> types.ModuleType:
-    names = getattr(module, "__all__", None) or [name for name in vars(module) if not name.startswith("_")]
+    names = getattr(module, "__all__", None) or list(vars(module))
     view = types.ModuleType(f"{module.__name__} (public names only)")
     exported: List[str] = []
     for name in names:
@@ -119,11 +135,17 @@ def run_script(source: str, library: types.ModuleType) -> Tuple[str, Optional[st
     return printed.getvalue(), error
 
 
+def _exit_when_the_runner_is_gone(alive: int) -> None:
+    os.read(alive, 1)
+    os._exit(1)
+
+
 def main() -> int:
+    threading.Thread(target=_exit_when_the_runner_is_gone, args=(int(sys.argv[1]),), daemon=True).start()
     answers, requests = sys.stdin.buffer, sys.stdout.buffer
-    job = _receive(answers)
+    job = _from_runner(answers)
     printed, error = run_script(job["source"], _library(job["api"], requests, answers))
-    _send(requests, {"done": True, "output": printed, "error": error})
+    send(requests, {"done": True, "output": printed, "error": error})
     return 0
 
 

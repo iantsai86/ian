@@ -1,54 +1,16 @@
 import http.client
-import io
 import json
+import socket
 import sys
+import threading
 import urllib.error
+import urllib.request
 
 import pytest
 
 import gitlab_ro
 import gitlab_run
-
-HOST = "https://gitlab.example.com"
-
-
-class FakeResponse:
-    def __init__(self, payload, headers=None):
-        self._stream = io.BytesIO(payload if isinstance(payload, bytes) else json.dumps(payload).encode())
-        self.headers = headers or {}
-
-    def read(self, size=-1):
-        return self._stream.read(size)
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        return False
-
-
-@pytest.fixture
-def run(monkeypatch, tmp_path, capsys):
-    def go(source, *replies, args=(), token="test-token", real_open=False):
-        pending = list(replies)
-        requests = []
-
-        def fake_open(request, timeout):
-            requests.append(request)
-            reply = pending.pop(0)
-            if isinstance(reply, Exception):
-                raise reply
-            return reply
-
-        if not real_open:
-            monkeypatch.setattr(gitlab_ro, "_open", fake_open)
-        monkeypatch.setenv("GITLAB_TOKEN", token)
-        script = tmp_path / "script.py"
-        script.write_text(source, encoding="utf-8")
-        code = gitlab_run.main(["--host", HOST, *args, str(script)])
-        return code, capsys.readouterr().out, requests
-
-    return go
+from gitlab_fakes import HOST, FakeResponse, http_error
 
 
 LIST_FAILED = """
@@ -93,12 +55,21 @@ def test_rerun_gives_the_same_result(run):
     ("posix = __loader__.load_module('posix')\n", "line 1: name __loader__ is private"),
     ("x = __spec__\n", "line 1: name __spec__ is private"),
     ("import json.decoder as decoder\n", "line 1: import of json.decoder is not allowed"),
+    ("def table(function):\n    return {}\n@table\ndef __builtins__():\n    pass\n", "line 4: __builtins__ is not allowed"),
+    ("class __builtins__:\n    pass\n", "line 1: __builtins__ is not allowed"),
+    ("import json as __builtins__\n", "line 1: __builtins__ is not allowed"),
+    ("from json import loads as __import__\n", "line 1: __import__ is not allowed"),
+    ("def peek(__class__):\n    pass\n", "line 1: name __class__ is private"),
+    ("try:\n    pass\nexcept Exception as __builtins__:\n    pass\n", "line 3: __builtins__ is not allowed"),
+    ("def swap():\n    global __builtins__\n", "line 2: __builtins__ is not allowed"),
+    ("from json import gi_frame\n", "line 1: name gi_frame is not allowed"),
+    ("from json import f_back as value\n", "line 1: name f_back is not allowed"),
 ])
 def test_refused_script_is_not_run(run, source, reason):
     code, out, requests = run(source + "print('ran')\n")
 
     assert code == 1
-    assert reason in out
+    assert f"-- refused: {reason}" in out
     assert "ran" not in out.replace(reason, "")
     assert requests == []
 
@@ -138,13 +109,14 @@ def test_a_module_cannot_be_imported_from_an_allowed_module(run, source):
 
 
 @pytest.mark.skipif(sys.version_info < (3, 10), reason="match needs Python 3.10")
-def test_a_match_pattern_cannot_name_a_private_attribute(run):
-    source = "from gitlab_ro import list_pipelines\nmatch list_pipelines:\n    case object(__globals__=inside):\n        print('ran')\n"
+@pytest.mark.parametrize("pattern", ["object(__globals__=inside)", "Peek(inside)", "str(inside)"])
+def test_a_match_statement_is_refused(run, pattern):
+    source = f"from gitlab_ro import list_pipelines\nPeek = object\nmatch list_pipelines:\n    case {pattern}:\n        print('ran')\n"
 
     code, out, _ = run(source)
 
     assert code == 1
-    assert "-- refused: line 3: attribute __globals__ is private" in out
+    assert "-- refused: line 3: match is not allowed, use if" in out
     assert "ran" not in out
 
 
@@ -177,7 +149,7 @@ def test_token_value_is_replaced_wherever_it_would_be_printed(run):
 
 @pytest.mark.parametrize("ending", ["\r", "\n"])
 def test_token_with_a_line_ending_is_refused_and_never_printed(run, ending):
-    code, out, _ = run(LIST_FAILED, token="test-token" + ending, real_open=True)
+    code, out, _ = run(LIST_FAILED, token="test-token" + ending)
 
     assert code == 1
     assert "error: GITLAB_TOKEN" in out
@@ -222,6 +194,41 @@ def test_a_refused_call_the_script_catches_still_exits_3(run):
     assert requests == []
 
 
+UNSENDABLE = """
+import datetime
+from gitlab_ro import list_pipelines, list_pipeline_jobs, get_job_log
+since = datetime.datetime(2026, 12, 16, tzinfo=datetime.timezone.utc)
+try:
+    rows = %s
+except Exception:
+    rows = []
+print("found", len(rows))
+"""
+
+
+@pytest.mark.parametrize("call, name", [
+    ('list_pipelines(42, status="failed", updated_after=since)', "list_pipelines"),
+    ('list_pipeline_jobs(42, 7, scope={"failed"})', "list_pipeline_jobs"),
+    ('get_job_log(42, b"7")', "get_job_log"),
+])
+def test_a_call_with_an_argument_that_cannot_be_sent_is_recorded_even_when_caught(run, call, name):
+    code, out, requests = run(UNSENDABLE % call)
+
+    assert out.splitlines()[0] == "found 0"
+    assert "-- ledger: 0 GET, 1 failed" in out
+    assert f"-- failed: {name}: TypeError: an argument is not plain data" in out
+    assert code == 3
+    assert requests == []
+
+
+def test_a_call_with_an_argument_that_cannot_be_sent_raises_in_the_script(run):
+    code, out, _ = run("import datetime\nfrom gitlab_ro import list_pipelines\nlist_pipelines(42, updated_after=datetime.date(2026, 12, 16))\n")
+
+    assert code == 1
+    assert "-- script error: line 3: TypeError: an argument is not plain data" in out
+    assert "a time is text such as" in out
+
+
 def test_script_raising_a_base_exception_is_reported_like_any_other(run):
     source = "class Loud(BaseException):\n    pass\nprint('before')\nraise Loud('\\x1b[31m' + 'A' * 1000)\n"
 
@@ -230,12 +237,12 @@ def test_script_raising_a_base_exception_is_reported_like_any_other(run):
     assert code == 1
     assert out.splitlines()[0] == "before"
     assert "-- ledger: 0 GET" in out
-    error = [line for line in out.splitlines() if line.startswith("-- script error:")][0]
+    error = next(line for line in out.splitlines() if line.startswith("-- script error:"))
     assert "line 4: Loud" in error and "\x1b" not in error and len(error) < 320
 
 
 def test_failed_call_exits_3_and_is_named(run):
-    code, out, _ = run(LIST_FAILED, urllib.error.HTTPError(HOST, 403, "Forbidden", {}, None))
+    code, out, _ = run(LIST_FAILED, http_error(403))
 
     assert code == 3
     assert "-- ledger: 1 GET, 1 failed, 0 lists cut short" in out
@@ -286,10 +293,11 @@ def test_missing_token_exits_1_and_names_the_variable(monkeypatch, tmp_path, cap
     assert "GITLAB_TOKEN is not set" in capsys.readouterr().out
 
 
-def test_bad_host_exits_1_before_running(run):
-    code = gitlab_run.main(["--host", "http://gitlab.example.com", "/nonexistent"])
+def test_bad_host_exits_1_before_running(monkeypatch, capsys):
+    monkeypatch.setenv("GITLAB_TOKEN", "test-token")
 
-    assert code == 1
+    assert gitlab_run.main(["--host", "http://gitlab.example.com", "/nonexistent"]) == 1
+    assert "error: host must look like https://gitlab.example.com" in capsys.readouterr().out
 
 
 def test_unreadable_script_exits_1(monkeypatch, capsys):
@@ -300,7 +308,7 @@ def test_unreadable_script_exits_1(monkeypatch, capsys):
 
 
 def test_token_never_appears_in_output(run):
-    code, out, _ = run(LIST_FAILED, urllib.error.HTTPError(HOST, 401, "Unauthorized", {}, None))
+    code, out, _ = run(LIST_FAILED, http_error(401))
 
     assert "test-token" not in out
 
@@ -340,9 +348,60 @@ for job in list_pipeline_jobs(42, 7, scope="failed"):
 def test_a_job_log_that_fails_or_is_cut_exits_3(run):
     source = "from gitlab_ro import get_job_log\nprint(len(get_job_log(42, 9)), len(get_job_log(42, 10, max_bytes=5)))\n"
 
-    code, out, _ = run(source, urllib.error.HTTPError(HOST, 404, "Not Found", {}, None), FakeResponse(b"0123456789"))
+    code, out, _ = run(source, http_error(404), FakeResponse(b"0123456789"))
 
     assert code == 3
     assert out.splitlines()[0] == "0 5"
     assert "-- failed: projects/42/jobs/9/trace: HTTP 404" in out
     assert "-- cut short: projects/42/jobs/10/trace: kept the last 5 bytes of a longer log" in out
+
+
+def serve_once(reply):
+    """Answer one HTTP request on 127.0.0.1 with `reply`, then close the connection."""
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+
+    def answer():
+        connection, _ = listener.accept()
+        received = b""
+        while b"\r\n\r\n" not in received:
+            received += connection.recv(65536)
+        connection.sendall(reply)
+        connection.shutdown(socket.SHUT_WR)
+        connection.close()
+        listener.close()
+
+    threading.Thread(target=answer, daemon=True).start()
+    return listener.getsockname()[1]
+
+
+@pytest.mark.parametrize("arrived, code, ledger", [
+    (260000, 3, "-- ledger: 1 GET, 1 failed, 0 lists cut short, fetched 260.0 KB"),
+    (1000000, 0, "-- ledger: 1 GET, 0 failed, 0 lists cut short, fetched 1000.0 KB"),
+])
+def test_a_job_log_cut_off_in_transit_is_not_a_complete_answer(run, arrived, code, ledger):
+    head = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 1000000\r\nConnection: close\r\n\r\n"
+    port = serve_once(head + b"line\n" * (arrived // 5))
+
+    real_open = gitlab_ro._open
+
+    def local_open(request, timeout):
+        local = urllib.request.Request(request.full_url.replace(HOST, f"http://127.0.0.1:{port}"), method=request.get_method())
+        return real_open(local, timeout)
+
+    source = "from gitlab_ro import get_job_log\nprint('bytes', len(get_job_log(42, 9)))\n"
+    exit_code, out, _ = run(source, opener=local_open)
+
+    assert out.splitlines()[0] == f"bytes {arrived}"
+    assert ledger in out
+    assert exit_code == code
+    assert ("-- failed: projects/42/jobs/9/trace: the reply stopped early, 260000 of 1000000 bytes arrived" in out) == (code == 3)
+
+
+def test_more_refusals_than_fit_are_counted_not_dropped(run):
+    code, out, _ = run("".join(f"import os{n}\n" for n in range(12)))
+
+    assert code == 1
+    assert out.count("-- refused: line") == 10
+    assert out.splitlines()[-1] == "-- refused: and 2 more"

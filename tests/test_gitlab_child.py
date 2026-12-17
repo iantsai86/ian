@@ -1,56 +1,21 @@
 """The script runs in its own process. These tests turn the script check off and show
 what a script that got past it still cannot reach."""
-import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
 
 import pytest
 
-import gitlab_ro
 import gitlab_run
-
-HOST = "https://gitlab.example.com"
-
-ESCAPE = """
-def find(name):
-    for cls in ().__class__.__base__.__subclasses__():
-        if cls.__name__ == "_wrap_close":
-            return cls.__init__.__globals__[name]
-"""
-
-
-class FakeResponse:
-    def __init__(self, payload):
-        self._body = json.dumps(payload).encode()
-        self.headers = {}
-
-    def read(self):
-        return self._body
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        return False
+from gitlab_fakes import ESCAPE, HOST, FakeResponse
 
 
 @pytest.fixture
-def run_unchecked(monkeypatch, tmp_path, capsys):
-    def go(source, *replies):
-        pending = list(replies)
-        requests = []
-
-        def fake_open(request, timeout):
-            requests.append(request)
-            return pending.pop(0)
-
-        monkeypatch.setattr(gitlab_ro, "_open", fake_open)
-        monkeypatch.setattr(gitlab_run, "check_script", lambda source: [])
-        monkeypatch.setenv("GITLAB_TOKEN", "test-token")
-        script = tmp_path / "script.py"
-        script.write_text(ESCAPE + source, encoding="utf-8")
-        code = gitlab_run.main(["--host", HOST, str(script)])
-        return code, capsys.readouterr().out, requests
-
-    return go
+def run_unchecked(run):
+    return lambda source, *replies: run(ESCAPE + source, *replies, checked=False)
 
 
 def test_the_script_process_has_no_token_and_none_of_the_callers_environment(run_unchecked):
@@ -114,3 +79,46 @@ sys.__stdout__.buffer.flush()
     assert "-- ledger: 0 GET" in out
     assert "-- script error: the script's process ended early" in out
     assert requests == []
+
+
+def wait_until(condition, seconds=10):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if condition():
+            return True
+        time.sleep(0.1)
+    return condition()
+
+
+def children_of(pid):
+    return [int(found) for found in subprocess.run(["pgrep", "-P", str(pid)], capture_output=True, text=True, check=False).stdout.split()]
+
+
+def is_running(pid):
+    state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, check=False).stdout.strip()
+    return bool(state) and not state.startswith("Z")
+
+
+@pytest.mark.parametrize("name", ["SIGTERM", "SIGINT", "SIGKILL"])
+def test_a_runner_that_is_stopped_does_not_leave_the_script_process_running(tmp_path, name):
+    script = tmp_path / "spin.py"
+    script.write_text("count = 0\nwhile True:\n    count += 1\n", encoding="utf-8")
+    runner = subprocess.Popen(
+        [sys.executable, str(Path(gitlab_run.__file__)), "--host", HOST, str(script)],
+        env={"PATH": "/usr/bin:/bin", "GITLAB_TOKEN": "test-token"}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    child = None
+    try:
+        assert wait_until(lambda: children_of(runner.pid)), "the runner never started the script's process"
+        child = children_of(runner.pid)[0]
+        runner.send_signal(getattr(signal, name))
+        runner.wait(timeout=10)
+
+        assert wait_until(lambda: not is_running(child)), f"the script's process {child} outlived a runner stopped by {name}"
+    finally:
+        for pid in (runner.pid, child):
+            try:
+                if pid:
+                    os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass

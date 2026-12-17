@@ -61,7 +61,7 @@ EOF
 -- ledger: 1 GET, 0 failed, 0 lists cut short, fetched 743 B, printed 108 B of 8.0 KB cap
 ```
 
-The library covers `list_pipelines`, `list_pipeline_jobs` and `get_job_log` so far. It needs `GITLAB_TOKEN` and sends only GET requests. The script runs in its own process, which does not get the token. The [design](docs/designs/gitlab-code-driven-reads.md) has the rules, the measurements, and what comes next.
+The library covers `list_pipelines`, `list_pipeline_jobs` and `get_job_log` so far. It needs `GITLAB_TOKEN` and sends only GET requests. The script runs in its own process, which does not get the token. That process is started inside an OS sandbox (`sandbox-exec` on macOS, `bwrap` on Linux), so it cannot read your files or use the network. On a machine with no working sandbox the script is not run. The [design](docs/designs/gitlab-code-driven-reads.md) has the rules, the measurements, and what comes next.
 
 ## Playbooks
 
@@ -96,7 +96,7 @@ The [principles](skills/work/principles.md) are fourteen short rules. Where a to
 | The plan is the change | `scripts/plan_summary.py`, which exits 2 on a delete nobody approved |
 | Explicit target, and state changes are code | `hooks/guard.py`, which asks before `az account set`, `aws configure set`, `tofu state` writes, `tofu import`, `taint`, and `force-unlock` |
 | Ask before changing shared state | `hooks/guard.py`: `tofu apply`/`destroy`, `git push`, `gh` and `glab` merges, API writes, and pipeline runs, `curl` write requests, and `az`/`aws` commands with a known write verb. Shell commands only; MCP tools are not checked. |
-| GitLab reads stay read-only and bounded | `scripts/gitlab_ro.py` sends only GET, to an allowlist of paths. `scripts/gitlab_run.py` checks the script, runs it in a process without the token, caps its output, and exits 3 when a call failed or a list was cut short. |
+| GitLab reads stay read-only and bounded | `scripts/gitlab_ro.py` sends only GET, to an allowlist of paths. `scripts/gitlab_run.py` checks the script, runs it in a process without the token and inside an OS sandbox (`scripts/gitlab_sandbox.py`), caps its output, and exits 3 when a call failed or a list was cut short. On a machine with no working sandbox it runs nothing and exits 1. |
 | Every playbook is reachable and every link resolves | `scripts/check_skills.py`, in CI |
 
 The guard asks; it never blocks outright, so you stay in charge. It is a seatbelt for honest mistakes, not a sandbox.
@@ -109,7 +109,7 @@ agents/worker.md  delegate that reads the router before it works
 hooks/            guard.py and its registration
 skills/work/      the router, principles.md, and playbooks/
 skills/verify/ skills/impact/ skills/attack/ skills/lesson/
-scripts/          check_shell.py, plan_summary.py, check_skills.py, gitlab_ro.py, gitlab_run.py, gitlab_child.py
+scripts/          check_shell.py, plan_summary.py, check_skills.py, gitlab_ro.py, gitlab_run.py, gitlab_child.py, gitlab_sandbox.py
 docs/designs/     designs for features, built or proposed
 evals/            cases for `claude plugin eval`
 tests/            pytest for every script and the hook

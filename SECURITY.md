@@ -12,6 +12,8 @@ Include the command or input, what ian did, and what you expected it to do.
 
 - A shell command the README says the guard covers ("Rules and what enforces them") that runs without a prompt.
 - Input that makes `check_shell.py` or `plan_summary.py` report success when it should fail.
+- `gitlab_ro.py` sending anything but a GET, following a redirect, or reading a path outside its allowlist.
+- A script that `gitlab_run.py` accepts and that reads a file, opens a network connection of its own, or prints the token.
 - Anything in this repository that runs code or sends data the user did not ask for.
 
 ## Known limits
@@ -19,6 +21,7 @@ Include the command or input, what ian did, and what you expected it to do.
 These are documented and are not treated as vulnerabilities.
 
 - The guard reads shell commands only, and it asks rather than blocks. MCP tool calls, CLIs it has no rule for (such as `kubectl`, `helm`, and `databricks`), `az rest`, and writes made inside a script get no prompt.
+- `gitlab_run.py` checks a script's syntax and gives it filtered modules, in the same process that holds `GITLAB_TOKEN`. That stops honest mistakes. It is not a sandbox, and it has not had an independent review.
 - `check_shell.py` does not detect argument lists that run a shell (`["bash", "-c", cmd]`), `from os import *`, calls made through `getattr`, or `shell=True` passed through `**kwargs`.
 
 ## Response

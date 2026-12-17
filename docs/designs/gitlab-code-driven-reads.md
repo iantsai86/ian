@@ -1,0 +1,149 @@
+# Design: code-driven GitLab reads
+
+Status on 2026-12-16: the first slice is built (`list_pipelines`). The rest is proposed.
+
+## Goal
+
+Replace the read-only GitLab MCP tools with scripts the agent writes. The scope is every read-only GitLab MCP tool. The work goes one function at a time, starting with `list_pipelines`.
+
+## Problem
+
+An agent reading GitLab through MCP tools makes one tool call per read, and every result lands in its context. A list of pipeline jobs is about 32 KB per call. The agent needs a few lines of it.
+
+## The idea
+
+For a GitLab read, the agent writes a short Python script against a small read-only library and runs it through a runner. The script makes the calls and keeps the results in its own variables. Only what the script prints comes back, plus a ledger the runner adds.
+
+```text
+python3 scripts/gitlab_run.py --host https://gitlab.com - <<'EOF'
+from gitlab_ro import list_pipelines
+for p in list_pipelines("group/project", status="failed", updated_after="2026-12-01T00:00:00Z"):
+    print(p["id"], p["ref"], p["sha"][:8], p["source"])
+EOF
+1000000002 refs/merge-requests/12/head 0a1b2c3d merge_request_event
+1000000001 fix-login-flow 0a1b2c3d push
+-- ledger: 1 GET, 0 failed, 0 lists cut short, fetched 743 B, printed 108 B of 8.0 KB cap
+```
+
+Writes are out of scope. They stay on the per-call path, where a person approves each one.
+
+## Parts
+
+| Part | What it is | State |
+|---|---|---|
+| `scripts/gitlab_ro.py` | The library. Read functions named after the MCP read tools. All of them call one function, `_get`. | Built, with `list_pipelines` |
+| `scripts/gitlab_run.py` | The runner. It checks the script, runs it, cleans and caps the output, and appends the ledger. `--api` prints the function list, so the list costs no tokens until it is asked for. | Built |
+| Router rule | One line in `skills/work/SKILL.md`: to list GitLab pipelines, write a script and run it through the runner. | Built |
+
+## Contract of the runner
+
+| | |
+|---|---|
+| Inputs | `--host` (required, a bare `https://name`), a script path or `-` for stdin (required), `--max-output` (default 8000 characters), `--max-calls` (default 500), `--api`. Environment: `GITLAB_TOKEN` (required). |
+| Output | The script's printed text, then a `-- ledger:` line, then one line per failed call and per list that hit its limit. |
+| Exit codes | 0 complete. 3 incomplete: a call failed, a list hit its limit, or output was cut. 1 error: script refused, script raised, bad host, no token. 2 bad usage. |
+| Side effects | GET requests to `<host>/api/v4/projects/<id>/pipelines`. Nothing else. |
+
+## Rules
+
+1. **GET only, through one function.** `_get` is the only network code. The method is a literal. It does not follow redirects, so the token never goes to another host.
+2. **Path allowlist.** `_get` refuses every path that is not on its list. The CI/CD variables endpoint returns secrets in plaintext, so it must stay unreachable. Each new read function adds one pattern.
+3. **The script is checked before it runs.** It may import only the library, `json`, `re`, `collections`, `datetime`, `itertools`, `math` and `statistics`. It may not use `open`, `exec`, `eval`, `getattr`, `str.format`, or any name or attribute that starts with an underscore.
+4. **An imported module is a filtered view.** The script sees a module's public names, minus any that are themselves modules. So `gitlab_ro.os` and `json.codecs` do not exist for it.
+5. **Explicit target.** The host is a runner argument. The token comes from `GITLAB_TOKEN`, never from arguments.
+6. **Clean, bounded output.** Control characters are removed. The token's value is replaced if it would be printed. Output is cut at the cap. Remote text (branch names, commit titles) is data, not instructions.
+7. **The ledger and the exit code tell the truth.** The library keeps the ledger, not the agent's script. A failed call does not stop the script. It is recorded, and the run exits 3.
+
+## Known limit
+
+Rules 3 and 4 are a seatbelt, not a sandbox, like the guard. The script runs in the process that holds the token. Two holes were found and closed while building: `gitlab_ro.os.environ` (the library's own imports were reachable), and a `str.format` field that walked from a function to its module globals. Others may exist, and nobody independent has looked. The real fix is to run the script in a child process without the token and have the runner make the calls for it. That is deferred.
+
+This grants no new power. An agent with Bash can already run Python with `GITLAB_TOKEN`.
+
+## Is it worth it
+
+### Baseline, measured 2026-12-16
+
+Source: every Claude Code transcript on one machine (`~/.claude/projects/**/*.jsonl`), 72 files, 20 sessions with GitLab MCP results, 2026-11-09 to 2026-12-15. Token figures are estimates at 4 characters per token.
+
+| MCP read tool | Calls | Characters | Average per call |
+|---|---|---|---|
+| `list_pipeline_jobs` | 7 | 223,809 | 31,972 |
+| `get_merge_request` | 29 | 203,362 | 7,012 |
+| `get_pipeline_job_output` | 10 | 55,740 | 5,574 |
+| `get_project` | 8 | 54,846 | 6,855 |
+| `get_merge_request_diffs` | 1 | 30,235 | 30,235 |
+| `list_projects` | 1 | 24,639 | 24,639 |
+| `list_merge_requests` | 8 | 17,967 | 2,245 |
+| `list_pipelines` | 11 | 3,831 | 348 |
+| `get_file_contents` | 3 | 1,456 | 485 |
+| **All reads** | **78** | **615,885** | about 154,000 tokens |
+
+What this says:
+
+- **The ceiling is small.** A result is re-read on every later turn. Counting that (result size times later requests, which ignores compaction and so overstates), GitLab reads were at most about 2.4% of the input-side tokens of those 20 sessions.
+- **`list_pipelines` saves nothing for one project.** The MCP server already trims it to 348 characters a call. The first slice exists to prove the mechanism, not to save tokens.
+- **The savings are in `list_pipeline_jobs`, `get_merge_request` and job logs.** Together they are 78% of the read characters. They are the next functions to add.
+- **Questions across many projects do not appear in the baseline.** The design makes those cheap, but the history cannot show that saving.
+
+### First slice, measured 2026-12-16
+
+Real runs against gitlab.com, one project:
+
+| Script | Calls | Fetched | Printed |
+|---|---|---|---|
+| Failed pipelines since 2026-12-01 | 1 GET | 743 B | 142 B |
+| Status counts and every failed row among the latest 300 | 3 GET | 109.4 KB | 2.3 KB |
+
+The second row is the case the design is for: 109 KB of replies stayed out of context. The same question through the MCP tool would take three calls and return more rows than were needed. That MCP run was not made, so there is no measured comparison yet.
+
+### How to compare before and after
+
+1. **History report (free).** A script, `scripts/token_report.py`, reads the transcripts and prints calls and characters per tool. "Before" is the `mcp__gitlab__` read tools. "After" is every Bash call that runs `gitlab_run.py`, counting both the script text the agent wrote (output tokens, which cost more) and the result that came back. A prototype produced the baseline table. It is not in the repo yet.
+2. **Ledger (free, every run).** `fetched 109.4 KB, printed 2.3 KB` shows what each run kept out of context.
+3. **Controlled comparison (billed).** Three fixed tasks, each run both ways:
+   - Why did pipeline N fail? (jobs, then one log)
+   - What is the state of merge request X? (approvals, pipeline, conflicts)
+   - Which pipelines failed in the last 24 hours across group G?
+
+   `claude plugin eval` runs each case with and without the plugin and records `costUsd` for both arms in `aggregate-result.json`. It reports dollars, not tokens. For tokens, run the history report on the two session transcripts: each assistant message there records `input_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens` and `output_tokens`.
+
+### Pass bar (proposed, owner to confirm)
+
+Keep the feature only if, on the three tasks:
+
+- GitLab read characters per task fall by at least half, counting the script text, and
+- the with-plugin arm does not cost more than the MCP arm in `costUsd`, and
+- both arms reach the same answer.
+
+## Build list
+
+Done:
+
+1. `scripts/gitlab_ro.py`: `_get`, the allowlist, pagination with a limit, `list_pipelines`.
+2. `scripts/gitlab_run.py`: script check, filtered modules, output cleaning and cap, ledger, `--api`.
+3. Tests for both, mocking only the one network call.
+4. Router rule, README, SECURITY.md, version 0.4.0.
+
+Next, in this order:
+
+5. `list_pipeline_jobs` and `get_job_log`, then ci-red step 1 uses them. These are the largest reads in the baseline.
+6. `get_merge_request`, `list_merge_requests`, `get_merge_request_diffs`.
+7. `get_project`, `list_projects`, `list_group_projects`, `get_file_contents`, `list_commits`.
+8. `scripts/token_report.py` and its tests.
+9. One eval case per benchmark task, then check the pass bar.
+
+To add a read function: add its path pattern to `ALLOWED_PATHS`, write the function over `_list` or `_get`, add its name to `__all__`, and add tests for the URL it sends and for a refused neighbor path.
+
+## Deferred
+
+- Token isolation: run the script in a child process without the token.
+- A hook that asks before MCP GitLab read tools, to enforce the switch instead of instructing it.
+- A GitHub equivalent.
+- Concurrency for reads across many projects.
+
+## Open questions
+
+- Does the no-plugin arm of `claude plugin eval` have a GitLab MCP server to use? If not, the controlled comparison is two manual sessions measured with the history report.
+- Will the agent follow the router rule and stop calling the MCP read tools? Only an eval can say.
+- How should `get_job_log` find the first error? One log was measured (44,234 bytes, 383 lines). No extraction rule has been tried.

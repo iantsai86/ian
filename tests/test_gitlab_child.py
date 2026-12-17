@@ -1,0 +1,116 @@
+"""The script runs in its own process. These tests turn the script check off and show
+what a script that got past it still cannot reach."""
+import json
+
+import pytest
+
+import gitlab_ro
+import gitlab_run
+
+HOST = "https://gitlab.example.com"
+
+ESCAPE = """
+def find(name):
+    for cls in ().__class__.__base__.__subclasses__():
+        if cls.__name__ == "_wrap_close":
+            return cls.__init__.__globals__[name]
+"""
+
+
+class FakeResponse:
+    def __init__(self, payload):
+        self._body = json.dumps(payload).encode()
+        self.headers = {}
+
+    def read(self):
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+@pytest.fixture
+def run_unchecked(monkeypatch, tmp_path, capsys):
+    def go(source, *replies):
+        pending = list(replies)
+        requests = []
+
+        def fake_open(request, timeout):
+            requests.append(request)
+            return pending.pop(0)
+
+        monkeypatch.setattr(gitlab_ro, "_open", fake_open)
+        monkeypatch.setattr(gitlab_run, "check_script", lambda source: [])
+        monkeypatch.setenv("GITLAB_TOKEN", "test-token")
+        script = tmp_path / "script.py"
+        script.write_text(ESCAPE + source, encoding="utf-8")
+        code = gitlab_run.main(["--host", HOST, str(script)])
+        return code, capsys.readouterr().out, requests
+
+    return go
+
+
+def test_the_script_process_has_no_token_and_none_of_the_callers_environment(run_unchecked):
+    source = 'environ = find("environ")\nprint("TOKEN", str(environ.get("GITLAB_TOKEN"))[::-1], "HOME" in environ)\n'
+
+    code, out, _ = run_unchecked(source)
+
+    assert out.splitlines()[0] == "TOKEN enoN False"
+    assert code == 0
+
+
+def test_the_script_cannot_reach_the_ledger_or_the_allowlist(run_unchecked):
+    source = """
+from gitlab_ro import list_pipelines
+rows = list_pipelines(42)
+library = find("sys").modules.get("gitlab_ro")
+if library:
+    library._LEDGER.calls = 0
+    library.ALLOWED_PATHS = ()
+print(len(rows), library)
+"""
+    code, out, requests = run_unchecked(source, FakeResponse([{"id": 1}]))
+
+    assert out.splitlines()[0] == "1 None"
+    assert "-- ledger: 1 GET, 0 failed" in out
+    assert len(requests) == 1
+
+
+def test_a_forged_request_for_anything_but_a_read_function_is_refused_and_recorded(run_unchecked):
+    source = """
+sys = find("sys")
+sys.__stdout__.buffer.write(b'{"call": "_get", "args": ["projects/1/variables"], "kwargs": {}}\\n')
+sys.__stdout__.buffer.flush()
+print(sys.__stdin__.buffer.readline().decode())
+"""
+    code, out, requests = run_unchecked(source)
+
+    assert "not a read function" in out
+    assert "-- ledger: 0 GET, 1 failed" in out
+    assert requests == []
+    assert code == 3
+
+
+def test_a_script_process_that_dies_is_an_error_with_a_ledger(run_unchecked):
+    code, out, _ = run_unchecked('print("before")\nfind("_exit")(7)\n')
+
+    assert code == 1
+    assert "-- ledger: 0 GET" in out
+    assert "-- script error: the script's process ended early (exit code 7)" in out
+
+
+def test_a_request_the_runner_cannot_parse_is_an_error_with_a_ledger(run_unchecked):
+    source = """
+sys = find("sys")
+sys.__stdout__.buffer.write(b"[" * 100000 + b"\\\\n")
+sys.__stdout__.buffer.flush()
+"""
+    code, out, requests = run_unchecked(source)
+
+    assert code == 1
+    assert "-- ledger: 0 GET" in out
+    assert "-- script error: the script's process ended early" in out
+    assert requests == []

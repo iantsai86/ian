@@ -1,3 +1,4 @@
+import http.client
 import json
 import urllib.error
 
@@ -9,11 +10,14 @@ HOST = "https://gitlab.example.com"
 
 
 class FakeResponse:
-    def __init__(self, payload, headers=None):
+    def __init__(self, payload, headers=None, read_error=None):
         self._body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
         self.headers = headers or {}
+        self._read_error = read_error
 
     def read(self):
+        if self._read_error:
+            raise self._read_error
         return self._body
 
     def __enter__(self):
@@ -141,14 +145,36 @@ def test_redirects_are_never_followed():
     assert gitlab_ro._NoRedirect().redirect_request(None, None, 302, "Found", {}, "https://elsewhere.example") is None
 
 
-def test_missing_token_names_the_variable(gitlab, monkeypatch):
-    fake = gitlab()
-    monkeypatch.delenv("GITLAB_TOKEN")
+def test_missing_token_names_the_variable(monkeypatch):
+    monkeypatch.delenv("GITLAB_TOKEN", raising=False)
 
-    with pytest.raises(gitlab_ro.GitLabReadError, match="GITLAB_TOKEN"):
-        gitlab_ro.list_pipelines(42)
+    with pytest.raises(gitlab_ro.GitLabReadError, match="GITLAB_TOKEN is not set"):
+        gitlab_ro._configure(HOST)
 
-    assert fake.requests == []
+
+@pytest.mark.parametrize("token", ["test-token\r", "test-token\n", "test token", "t\u00e9st-token"])
+def test_token_no_header_can_carry_is_refused_without_showing_it(monkeypatch, token):
+    monkeypatch.setenv("GITLAB_TOKEN", token)
+
+    with pytest.raises(gitlab_ro.GitLabReadError, match="GITLAB_TOKEN") as refused:
+        gitlab_ro._configure(HOST)
+
+    assert "st" not in str(refused.value) and "token" not in str(refused.value)
+
+
+@pytest.mark.parametrize("failure, reason", [
+    (FakeResponse([], read_error=http.client.IncompleteRead(b"[")), "IncompleteRead"),
+    (http.client.BadStatusLine("garbage"), "BadStatusLine"),
+    (ValueError("Invalid header value b'test-token\\r'"), "ValueError"),
+    (FakeResponse(b"[" * 100000), "reply is not JSON"),
+])
+def test_any_failure_on_a_later_page_is_recorded_and_keeps_earlier_rows(gitlab, failure, reason):
+    gitlab(FakeResponse([{"id": n} for n in range(100)], {"X-Next-Page": "2"}), failure)
+
+    rows = gitlab_ro.list_pipelines(42, limit=300)
+
+    assert len(rows) == 100
+    assert gitlab_ro._LEDGER.failed == [f"projects/42/pipelines: {reason}"]
 
 
 @pytest.mark.parametrize("host", [
@@ -158,19 +184,24 @@ def test_missing_token_names_the_variable(gitlab, monkeypatch):
     "https://gitlab.example.com/api/v4",
     "https://gitlab.example.com?x=1",
     "https://",
+    "https://gitlab.example.com:abc",
+    "https://gitlab.example.com:99999",
+    "https://[",
 ])
 def test_host_must_be_a_bare_https_origin(host):
     with pytest.raises(gitlab_ro.GitLabReadError, match="host"):
         gitlab_ro._configure(host)
 
 
-def test_call_cap_stops_the_script(gitlab):
-    gitlab(FakeResponse([]), FakeResponse([]))
+def test_call_cap_is_recorded_and_returns_what_it_has(gitlab):
+    fake = gitlab(FakeResponse([{"id": n} for n in range(100)], {"X-Next-Page": "2"}))
     gitlab_ro._configure(HOST, max_calls=1)
 
-    gitlab_ro.list_pipelines(42)
-    with pytest.raises(gitlab_ro.GitLabReadError, match="call cap"):
-        gitlab_ro.list_pipelines(43)
+    rows = gitlab_ro.list_pipelines(42, limit=300)
+
+    assert len(rows) == 100
+    assert len(fake.requests) == 1
+    assert gitlab_ro._LEDGER.failed == ["projects/42/pipelines: call cap of 1 reached: narrow the script or raise --max-calls"]
 
 
 @pytest.mark.parametrize("kwargs", [{"status": "exploded"}, {"sort": "sideways"}, {"limit": 0}, {"limit": "10"}])

@@ -14,9 +14,15 @@ cannot read your files, write a file, use the network, or see another process.
           read-only, plus a fresh /dev. A program under /usr can still be started,
           but it is inside the same sandbox.
 
-Anywhere else, or when the tool is missing or cannot start Python here, there is no
-sandbox. `contained` then raises NoSandboxError with the reason. It never hands back a
-command that would run outside a sandbox.
+The tool is looked for in TOOL_FOLDERS only, never on PATH, so a program of the same
+name somewhere else is not used. Before the command is handed back it is tried once:
+Python is started inside the sandbox and told to read a file that was just made
+outside it. The sandbox counts as working only if Python starts and that read is
+refused. A tool that runs Python without containing it fails this test.
+
+Anywhere else, or when the tool is missing, cannot start Python here, or does not
+contain it, there is no sandbox. `contained` then raises NoSandboxError with the
+reason. It never hands back a command that would run outside a sandbox.
 """
 from __future__ import annotations
 
@@ -24,9 +30,19 @@ import os
 import shutil
 import subprocess
 import sys
-from typing import Callable, Dict, List, Sequence, Tuple
+import tempfile
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 PROBE_SECONDS = 10
+TOOL_FOLDERS = ("/usr/bin", "/bin")
+NOT_CONTAINED = 3
+PROBE = f"""import sys
+try:
+    open(sys.argv[1]).close()
+except OSError:
+    sys.exit(0)
+sys.exit({NOT_CONTAINED})
+"""
 MACOS_RULES = (
     "(version 1)",
     "(deny default)",
@@ -67,15 +83,28 @@ def _linux(tool: str, folders: Sequence[str], files: Sequence[str]) -> List[str]
 TOOLS: Dict[str, Tuple[str, Builder]] = {"darwin": ("sandbox-exec", _macos), "linux": ("bwrap", _linux)}
 
 
-def _starts(command: Sequence[str]) -> bool:
+def _exit_code(command: Sequence[str]) -> Optional[int]:
     try:
         probe = subprocess.run(
             command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             env={}, timeout=PROBE_SECONDS, check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
-        return False
-    return probe.returncode == 0
+        return None
+    return probe.returncode
+
+
+def _try(name: str, command: Sequence[str]) -> None:
+    """Run PROBE with `command` on a file made outside the sandbox. Raises unless Python starts and the read is refused."""
+    try:
+        with tempfile.NamedTemporaryFile() as outside:
+            outcome = _exit_code([*command, "-I", "-c", PROBE, outside.name])
+    except OSError:
+        raise NoSandboxError("cannot make the file the sandbox is tested with") from None
+    if outcome == NOT_CONTAINED:
+        raise NoSandboxError(f"{name} ran Python but did not stop it reading a file")
+    if outcome != 0:
+        raise NoSandboxError(f"{name} could not start Python here")
 
 
 def contained(arguments: Sequence[str], readable: Sequence[str]) -> List[str]:
@@ -87,12 +116,11 @@ def contained(arguments: Sequence[str], readable: Sequence[str]) -> List[str]:
     if sys.platform not in TOOLS:
         raise NoSandboxError(f"there is no sandbox for {sys.platform}")
     name, build = TOOLS[sys.platform]
-    tool = shutil.which(name)
+    tool = shutil.which(name, path=os.pathsep.join(TOOL_FOLDERS))
     if not tool:
-        raise NoSandboxError(f"{name} is not installed")
+        raise NoSandboxError(f"{name} is not in {' or '.join(TOOL_FOLDERS)}")
     python = os.path.realpath(sys.executable)
     install = sorted({os.path.realpath(path) for path in (sys.base_prefix, sys.base_exec_prefix)})
     sandbox = build(tool, install, [os.path.realpath(path) for path in readable])
-    if not _starts([*sandbox, python, "-I", "-c", "pass"]):
-        raise NoSandboxError(f"{name} could not start Python here")
+    _try(name, [*sandbox, python])
     return [*sandbox, python, *arguments]

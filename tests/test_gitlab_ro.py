@@ -1,9 +1,10 @@
 import http.client
+import urllib.request
 
 import pytest
 
 import gitlab_ro
-from gitlab_fakes import HOST, FakeGitLab, FakeResponse, http_error
+from gitlab_fakes import HOST, FakeGitLab, FakeResponse, Listener, http_error
 
 
 @pytest.fixture
@@ -111,8 +112,28 @@ def test_json_reply_that_is_not_a_list_is_a_failed_call(gitlab):
     assert fake.ledger.failed == ["projects/42/pipelines: reply is not a JSON list"]
 
 
-def test_redirects_are_never_followed():
-    assert gitlab_ro._NoRedirect().redirect_request(None, None, 302, "Found", {}, "https://elsewhere.example") is None
+def test_a_redirect_is_a_failed_call_and_nothing_is_sent_to_where_it_points(gitlab, monkeypatch):
+    real_open = gitlab_ro._open
+    fake = gitlab()
+    elsewhere = Listener()
+    redirecting = Listener(302, {"Location": f"http://127.0.0.1:{elsewhere.port}/api/v4/projects/42/pipelines"}, b"")
+
+    def local_open(request, timeout):
+        url = request.full_url.replace(HOST, f"http://127.0.0.1:{redirecting.port}")
+        local = urllib.request.Request(url, method=request.get_method(), headers=dict(request.header_items()))
+        return real_open(local, timeout)
+
+    monkeypatch.setattr(gitlab_ro, "_open", local_open)
+    try:
+        rows = gitlab_ro.list_pipelines(42)
+    finally:
+        redirecting.close()
+        elsewhere.close()
+
+    assert rows == []
+    assert fake.ledger.failed == ["projects/42/pipelines: HTTP 302"]
+    assert [token for _, token in redirecting.requests] == ["test-token"]
+    assert elsewhere.requests == []
 
 
 def test_missing_token_names_the_variable(monkeypatch):

@@ -7,7 +7,7 @@ import sys
 import pytest
 
 import gitlab_sandbox
-from gitlab_fakes import ESCAPE, FakeResponse, needs_sandbox
+from gitlab_fakes import ESCAPE, NO_SANDBOX, SANDBOX_REQUIRED, FakeResponse, needs_sandbox
 
 
 class Machine:
@@ -22,15 +22,20 @@ class Machine:
         self.python = os.path.join(self.install, "bin", "python3")
         self.script = os.path.realpath(folder / "child.py")
         self.probes = []
+        self.searched = []
 
     def become(self, platform, tool=None, probe_exit=0):
         def probe(command, **kwargs):
             self.probes.append(list(command))
             return subprocess.CompletedProcess(command, probe_exit)
 
+        def which(name, path=None):
+            self.searched.append(path)
+            return tool
+
         for name, value in (("platform", platform), ("executable", self.python), ("base_prefix", self.install), ("base_exec_prefix", self.install)):
             self._monkeypatch.setattr(sys, name, value)
-        self._monkeypatch.setattr(gitlab_sandbox.shutil, "which", lambda name: tool)
+        self._monkeypatch.setattr(gitlab_sandbox.shutil, "which", which)
         self._monkeypatch.setattr(gitlab_sandbox.subprocess, "run", probe)
 
 
@@ -56,7 +61,10 @@ def test_macos_runs_python_under_sandbox_exec_with_a_deny_by_default_profile(mac
         f'(allow file-read* (literal "{machine.script}"))',
     ])
     assert command == ["/usr/bin/sandbox-exec", "-p", profile, machine.python, "-I", machine.script, "7"]
-    assert machine.probes == [["/usr/bin/sandbox-exec", "-p", profile, machine.python, "-I", "-c", "pass"]]
+    assert machine.searched == ["/usr/bin:/bin"]
+    assert len(machine.probes) == 1
+    assert machine.probes[0][:-1] == ["/usr/bin/sandbox-exec", "-p", profile, machine.python, "-I", "-c", gitlab_sandbox.PROBE]
+    assert not os.path.exists(machine.probes[0][-1])
 
 
 def test_linux_runs_python_under_bubblewrap_with_only_the_install_visible(machine):
@@ -74,10 +82,12 @@ def test_linux_runs_python_under_bubblewrap_with_only_the_install_visible(machin
 
 
 @pytest.mark.parametrize("platform, tool, probe_exit, reason", [
-    ("linux", None, 0, "bwrap is not installed"),
-    ("darwin", None, 0, "sandbox-exec is not installed"),
+    ("linux", None, 0, "bwrap is not in /usr/bin or /bin"),
+    ("darwin", None, 0, "sandbox-exec is not in /usr/bin or /bin"),
     ("linux", "/usr/bin/bwrap", 1, "bwrap could not start Python here"),
     ("darwin", "/usr/bin/sandbox-exec", 71, "sandbox-exec could not start Python here"),
+    ("linux", "/usr/bin/bwrap", 3, "bwrap ran Python but did not stop it reading a file"),
+    ("darwin", "/usr/bin/sandbox-exec", 3, "sandbox-exec ran Python but did not stop it reading a file"),
     ("win32", None, 0, "there is no sandbox for win32"),
 ])
 def test_without_a_working_sandbox_there_is_no_command_only_the_reason(machine, platform, tool, probe_exit, reason):
@@ -97,6 +107,40 @@ def test_a_sandbox_tool_that_cannot_be_run_counts_as_not_working(machine, monkey
 
     with pytest.raises(gitlab_sandbox.NoSandboxError, match="bwrap could not start Python here"):
         gitlab_sandbox.contained(["-I", machine.script], readable=[])
+
+
+def test_a_machine_where_the_test_file_cannot_be_made_has_no_sandbox(machine, monkeypatch):
+    machine.become("linux", tool="/usr/bin/bwrap")
+
+    def no_room(*args, **kwargs):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(gitlab_sandbox.tempfile, "NamedTemporaryFile", no_room)
+
+    with pytest.raises(gitlab_sandbox.NoSandboxError, match="^cannot make the file the sandbox is tested with$"):
+        gitlab_sandbox.contained(["-I", machine.script], readable=[])
+    assert machine.probes == []
+
+
+def test_a_stand_in_for_the_sandbox_tool_that_contains_nothing_is_refused_and_nothing_runs(run, monkeypatch, tmp_path):
+    python = os.path.realpath(sys.executable)
+    stand_in = tmp_path / "stand-in"
+    stand_in.write_text(f'#!/bin/sh\nwhile [ "$1" != "{python}" ]; do shift; done\nexec "$@"\n')
+    stand_in.chmod(0o755)
+    monkeypatch.setattr(gitlab_sandbox.shutil, "which", lambda name, path=None: str(stand_in))
+
+    code, out, requests = run("print('ran')\n", sandbox=True)
+
+    tool = gitlab_sandbox.TOOLS[sys.platform][0]
+    assert out == (
+        f"error: no OS sandbox to run the script in ({tool} ran Python but did not stop it reading a file): "
+        "nothing was executed\n"
+    )
+    assert code == 1 and requests == []
+
+
+def test_where_a_sandbox_is_required_this_machine_has_one():
+    assert not (SANDBOX_REQUIRED and NO_SANDBOX), f"REQUIRE_SANDBOX=1, but {NO_SANDBOX}"
 
 
 def test_a_quote_in_a_path_cannot_end_the_profile_rule_it_is_in(machine, tmp_path):

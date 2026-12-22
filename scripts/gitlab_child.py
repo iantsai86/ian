@@ -9,7 +9,10 @@ stdin. The last line sent is the script's printed text and its error, if any.
 
 The runner also passes the read end of a pipe it never writes to. When the runner
 ends, for any reason, that pipe closes and this process exits, so a stopped runner
-does not leave a script running.
+does not leave a script running. The thread that watches the pipe cannot run while
+the script is inside one long call into C, so the runner passes its deadline too,
+and this process sets it as its CPU limit. The kernel enforces that limit whatever
+the script is doing, and this process cannot raise it again.
 
 The script gets a short list of builtins and filtered views of the allowed modules.
 That is a seatbelt. What a script cannot reach from here is what the design relies on:
@@ -23,6 +26,7 @@ import inspect
 import io
 import json
 import os
+import resource
 import sys
 import threading
 import traceback
@@ -141,7 +145,14 @@ def _exit_when_the_runner_is_gone(alive: int) -> None:
     os._exit(1)
 
 
+def _limit_cpu(seconds: int) -> None:
+    ceiling = resource.getrlimit(resource.RLIMIT_CPU)[1]
+    limit = seconds if ceiling == resource.RLIM_INFINITY else min(seconds, ceiling)
+    resource.setrlimit(resource.RLIMIT_CPU, (limit, limit))
+
+
 def main() -> int:
+    _limit_cpu(int(sys.argv[2]))
     threading.Thread(target=_exit_when_the_runner_is_gone, args=(int(sys.argv[1]),), daemon=True).start()
     answers, requests = sys.stdin.buffer, sys.stdout.buffer
     job = _from_runner(answers)

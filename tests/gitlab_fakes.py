@@ -2,8 +2,11 @@
 
 ESCAPE gives a script `find(name)`, which returns any name from the `os` module of its process.
 """
+import http.server
 import io
 import json
+import os
+import threading
 import urllib.error
 
 import pytest
@@ -59,12 +62,44 @@ def http_error(code):
     return urllib.error.HTTPError(HOST, code, "error", {}, None)
 
 
-def _sandbox_works_here():
+class Listener:
+    """An HTTP server on 127.0.0.1 that gives every GET the same answer and records the path and token of each."""
+
+    def __init__(self, status=200, headers=None, body=b"[]"):
+        self.requests = []
+        listener = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802 - http.server's name
+                listener.requests.append((self.path, self.headers.get("PRIVATE-TOKEN")))
+                self.send_response(status)
+                for name, value in {"Content-Length": str(len(body)), **(headers or {})}.items():
+                    self.send_header(name, value)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        self._server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self._server.server_address[1]
+        threading.Thread(target=self._server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self._server.shutdown()
+        self._server.server_close()
+
+
+def _why_there_is_no_sandbox():
     try:
         gitlab_sandbox.contained(["-c", "pass"], [])
-    except gitlab_sandbox.NoSandboxError:
-        return False
-    return True
+    except gitlab_sandbox.NoSandboxError as error:
+        return str(error)
+    return None
 
 
-needs_sandbox = pytest.mark.skipif(not _sandbox_works_here(), reason="no working OS sandbox on this machine")
+NO_SANDBOX = _why_there_is_no_sandbox()
+SANDBOX_REQUIRED = os.environ.get("REQUIRE_SANDBOX") == "1"
+needs_sandbox = pytest.mark.skipif(
+    bool(NO_SANDBOX) and not SANDBOX_REQUIRED, reason=f"no working OS sandbox on this machine: {NO_SANDBOX}"
+)

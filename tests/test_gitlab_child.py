@@ -91,7 +91,9 @@ def wait_until(condition, seconds=10):
 
 
 def children_of(pid):
-    return [int(found) for found in subprocess.run(["pgrep", "-P", str(pid)], capture_output=True, text=True, check=False).stdout.split()]
+    """The script's process under `pid`. The sandbox's trial run of Python is a child too, and is not one of these."""
+    found = subprocess.run(["pgrep", "-P", str(pid), "-f", "gitlab_child.py"], capture_output=True, text=True, check=False)
+    return [int(one) for one in found.stdout.split()]
 
 
 def is_running(pid):
@@ -111,13 +113,20 @@ RUNNERS = {
 }
 
 
+BUSY = {
+    "a loop": "count = 0\nwhile True:\n    count += 1\n",
+    "one long call that never lets another thread run": "sum(range(10 ** 13))\n",
+}
+
+
 @pytest.mark.parametrize("name", ["SIGTERM", "SIGINT", "SIGKILL"])
+@pytest.mark.parametrize("busy_in", list(BUSY))
 @pytest.mark.parametrize("runs_in", ["plain process", pytest.param("sandbox", marks=needs_sandbox)])
-def test_a_runner_that_is_stopped_does_not_leave_the_script_process_running(tmp_path, runs_in, name):
+def test_a_runner_that_is_stopped_does_not_leave_the_script_process_running(tmp_path, runs_in, busy_in, name):
     script = tmp_path / "spin.py"
-    script.write_text("count = 0\nwhile True:\n    count += 1\n", encoding="utf-8")
+    script.write_text(BUSY[busy_in], encoding="utf-8")
     runner = subprocess.Popen(
-        [*RUNNERS[runs_in], "--host", HOST, str(script)],
+        [*RUNNERS[runs_in], "--host", HOST, "--max-seconds", "3", str(script)],
         env={"PATH": "/usr/bin:/bin", "GITLAB_TOKEN": "test-token", "PYTHONPATH": SCRIPTS},
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
@@ -125,6 +134,7 @@ def test_a_runner_that_is_stopped_does_not_leave_the_script_process_running(tmp_
     try:
         assert wait_until(lambda: children_of(runner.pid)), "the runner never started the script's process"
         child = children_of(runner.pid)[0]
+        time.sleep(1)  # until the script is running: a process that is still starting exits by itself, whatever it was about to run
         runner.send_signal(getattr(signal, name))
         runner.wait(timeout=10)
 

@@ -4,6 +4,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 
@@ -12,7 +13,7 @@ import pytest
 import gitlab_ro
 import gitlab_run
 import gitlab_sandbox
-from gitlab_fakes import HOST, FakeResponse, http_error
+from gitlab_fakes import HOST, FakeResponse, http_error, needs_sandbox
 
 
 LIST_FAILED = """
@@ -401,6 +402,89 @@ def test_a_job_log_cut_off_in_transit_is_not_a_complete_answer(run, arrived, cod
     assert ("-- failed: projects/42/jobs/9/trace: the reply stopped early, 260000 of 1000000 bytes arrived" in out) == (code == 3)
 
 
+DEADLINE = "-- script error: stopped at the 1-second deadline: narrow the script or raise --max-seconds"
+
+
+@pytest.mark.parametrize("sandbox", [False, pytest.param(True, marks=needs_sandbox)])
+def test_a_script_that_never_returns_is_stopped_at_the_deadline(run, monkeypatch, sandbox):
+    started = []
+    real_popen = subprocess.Popen
+
+    def popen(command, **kwargs):
+        started.append(real_popen(command, **kwargs))
+        return started[-1]
+
+    monkeypatch.setattr(gitlab_run.subprocess, "Popen", popen)
+    began = time.monotonic()
+
+    code, out, _ = run("while True:\n    pass\n", args=["--max-seconds", "1"], sandbox=sandbox)
+
+    assert out.splitlines() == ["-- ledger: 0 GET, 0 failed, 0 lists cut short, fetched 0 B, printed 0 B of 8.0 KB cap", DEADLINE]
+    assert code == 1
+    assert time.monotonic() - began < 5
+    assert started[-1].returncode is not None, "the script's process is still running"
+
+
+def serve_a_reply_that_never_finishes():
+    """Answer one HTTP request on 127.0.0.1 one byte at a time, for as long as the other end listens."""
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+
+    def answer():
+        connection, _ = listener.accept()
+        received = b""
+        while b"\r\n\r\n" not in received:
+            received += connection.recv(65536)
+        try:
+            connection.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1000000\r\n\r\n")
+            while True:
+                connection.sendall(b" ")
+                time.sleep(0.05)
+        except OSError:
+            pass
+        finally:
+            connection.close()
+            listener.close()
+
+    threading.Thread(target=answer, daemon=True).start()
+    return listener.getsockname()[1]
+
+
+def test_a_reply_that_never_finishes_is_stopped_at_the_deadline(run):
+    port = serve_a_reply_that_never_finishes()
+    real_open = gitlab_ro._open
+
+    def local_open(request, timeout):
+        local = urllib.request.Request(request.full_url.replace(HOST, f"http://127.0.0.1:{port}"), method=request.get_method())
+        return real_open(local, timeout)
+
+    began = time.monotonic()
+
+    code, out, _ = run(LIST_FAILED, opener=local_open, args=["--max-seconds", "1"])
+
+    assert out.splitlines() == ["-- ledger: 1 GET, 0 failed, 0 lists cut short, fetched 0 B, printed 0 B of 8.0 KB cap", DEADLINE]
+    assert code == 1
+    assert time.monotonic() - began < 5
+
+
+@pytest.mark.parametrize("flag, value, reason", [
+    ("--max-seconds", "0", "--max-seconds must be from 1 to 3600"),
+    ("--max-seconds", "3601", "--max-seconds must be from 1 to 3600"),
+    ("--max-seconds", "99999999999999999999", "--max-seconds must be from 1 to 3600"),
+    ("--max-calls", "0", "--max-output and --max-calls must be at least 1"),
+    ("--max-output", "0", "--max-output and --max-calls must be at least 1"),
+])
+def test_a_limit_out_of_range_is_bad_usage_and_nothing_runs(run, capsys, flag, value, reason):
+    with pytest.raises(SystemExit) as stopped:
+        run("print('ran')\n", args=[flag, value])
+
+    captured = capsys.readouterr()
+    assert stopped.value.code == 2
+    assert captured.err.splitlines()[-1].endswith(f"error: {reason}")
+    assert captured.out == ""
+
+
 def test_without_a_sandbox_the_script_is_not_run(run, monkeypatch):
     def no_sandbox(arguments, readable):
         raise gitlab_sandbox.NoSandboxError("bwrap is not installed")
@@ -435,7 +519,8 @@ def test_the_script_runs_with_exactly_the_command_the_sandbox_gave(run, monkeypa
 
     child = str(gitlab_run.CHILD)
     assert asked == [(["-I", child], [child])]
-    assert len(started) == 1 and started[0][:-1] == [sys.executable, "-B", "-I", child]
+    assert len(started) == 1 and started[0][:-2] == [sys.executable, "-B", "-I", child]
+    assert started[0][-1] == "25", "the script's process is told the default deadline"
     assert out.splitlines()[0] == "7 main" and code == 0
 
 

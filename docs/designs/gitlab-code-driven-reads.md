@@ -1,6 +1,6 @@
 # Design: code-driven GitLab reads
 
-Status on 2026-12-17: three read functions are built (`list_pipelines`, `list_pipeline_jobs`, `get_job_log`). The first slice has had one adversarial review; the two newer functions have not. The rest is proposed.
+Status on 2026-12-22: three read functions are built (`list_pipelines`, `list_pipeline_jobs`, `get_job_log`). All three have been through review, most recently on 2026-12-22 (build list, item 9). The rest is proposed.
 
 ## Goal
 
@@ -41,9 +41,9 @@ Writes are out of scope. They stay on the per-call path, where a person approves
 
 | | |
 |---|---|
-| Inputs | `--host` (required, a bare `https://name`), a script path or `-` for stdin (required), `--max-output` (default 8000 characters), `--max-calls` (default 500), `--api`. Environment: `GITLAB_TOKEN` (required). |
+| Inputs | `--host` (required, a bare `https://name`), a script path or `-` for stdin (required), `--max-output` (default 8000 characters), `--max-calls` (default 500), `--max-seconds` (default 25, at most 3600), `--api`. Environment: `GITLAB_TOKEN` (required). |
 | Output | The script's printed text, then a `-- ledger:` line, then one line per failed call and per list that hit its limit. On a machine with no working sandbox: one line, `error: no OS sandbox to run the script in (<reason>): nothing was executed`. |
-| Exit codes | 0 complete. 3 incomplete: a call failed or was refused, a list hit its limit, the call cap was reached, or output was cut. 1 error: script refused, script raised, the script's process died, no working OS sandbox, bad host, bad or missing token. 2 bad usage. |
+| Exit codes | 0 complete. 3 incomplete: a call failed or was refused, a list hit its limit, the call cap was reached, or output was cut. 1 error: script refused, script raised, the script's process died, the deadline passed, no working OS sandbox, bad host, bad or missing token. 2 bad usage. |
 | Side effects | GET requests to `<host>/api/v4/projects/<id>/pipelines`, `.../pipelines/<pipeline>/jobs` and `.../jobs/<job>/trace`. Nothing else. |
 
 ## Rules
@@ -56,7 +56,8 @@ Writes are out of scope. They stay on the per-call path, where a person approves
 6. **Explicit target.** The host is a runner argument. The token comes from `GITLAB_TOKEN`, never from arguments. Both are checked once, at start. A token that holds a space or a line ending is refused there, without being shown.
 7. **Clean, bounded output.** Control characters are removed. The token's value is replaced if it would be printed. Output is cut at the cap. Remote text (branch names, commit titles) is data, not instructions.
 8. **The ledger and the exit code tell the truth.** The runner keeps the ledger, not the agent's script. A failed call does not stop the script, whatever the failure: an HTTP error, a broken connection, a reply that stops short of its `Content-Length`, or the call cap. It is recorded, and the run exits 3. A call refused for a bad argument is recorded too, including an argument that cannot be sent to the runner, such as a `datetime`. So a script that catches the error still cannot exit 0.
-9. **The operating system contains the script's process.** The runner starts it inside a sandbox, where it can compute and talk to the runner over its pipes and nothing else: it cannot read your files, write a file, use the network, or see another process. On macOS that is `sandbox-exec` with a profile that denies everything and then allows reading the Python install. On Linux it is `bwrap`, when it is installed, with only `/usr` and the Python install visible. The runner starts Python once inside the sandbox before it trusts it. With no working sandbox the script is not run: the runner prints the reason and exits 1. There is no flag to run without one, because a script written by a model has to be contained.
+9. **The operating system contains the script's process.** The runner starts it inside a sandbox, where it can compute and talk to the runner over its pipes and nothing else: it cannot read your files, write a file, use the network, or see another process. On macOS that is `sandbox-exec` with a profile that denies everything and then allows reading the Python install. On Linux it is `bwrap`, when it is installed, with only `/usr` and the Python install visible. The runner looks for the tool in `/usr/bin` and `/bin` only, not on `PATH`. Before it trusts the sandbox it starts Python inside it once and tells it to read a file made outside: the sandbox counts only if Python starts and that read is refused, so a tool that runs Python without containing it is not used. With no working sandbox the script is not run: the runner prints the reason and exits 1. There is no flag to run without one, because a script written by a model has to be contained.
+10. **A run has a deadline.** `--max-seconds` (default 25) bounds the whole run. When it passes, the runner is interrupted wherever it is waiting, on the script or on a reply from GitLab. It kills the script's process, prints the ledger, and exits 1. The script's process also gets the deadline as a CPU limit that the kernel enforces, so a script that is still computing when the runner is killed stops by itself.
 
 ## Known limit
 
@@ -64,10 +65,12 @@ Rules 4 and 5 are a seatbelt, not a boundary, like the guard. Their job is to ca
 
 Rule 3 is what the design relies on, and what still holds when the check fails. A script that gets past the check cannot change what the runner sends or what the ledger says, and its own process has no token. Without a sandbox it can still do what any program you run can do: read files, run commands, open connections. With the check turned off on purpose, a script ran `ps` on the runner and saw the token in the runner's environment.
 
-Rule 9 is what stops that. With the check turned off and the sandbox on, the same kind of script could not read a file, write one, open a connection, or read the runner's environment, by `ps` or by asking the kernel directly. That is tested on macOS as an ordinary user, and on Linux as root in a container. Three limits remain:
+Rule 9 is what stops that. With the check turned off and the sandbox on, the same kind of script could not read a file, write one, open a connection, or read the runner's environment, by `ps` or by asking the kernel directly. That is tested on macOS as an ordinary user, and on Linux as root in a container. CI has a macOS job that runs those tests and fails when there is no sandbox to run them in. The Linux half is not run in CI. Five limits remain:
 
 - **The sandbox is not always there, and then nothing runs.** Ubuntu 24.04 stops an ordinary user's `bwrap` from setting up its namespaces unless the system allows it, and `bwrap` may not be installed at all. On such a machine every run ends with `error: no OS sandbox to run the script in` and exit 1, until `bwrap` works there. That includes a stock CI runner.
 - **Linux still lets the script start a program** that lives under `/usr`. The program is inside the same sandbox, so it sees no network, no other process and none of your files.
+- **The deadline bounds time, not memory.** Within its seconds a script can still build a very large value, and a reply from GitLab is read whole before it is parsed.
+- **Looking up a host name cannot be interrupted.** The alarm is a signal, and Python acts on a signal only between calls into C. A name lookup that hangs is one such call, so the deadline takes effect when the lookup returns.
 - **The macOS profile builds on Apple's `system.sb`**, which allows talking to some system services. `sandbox-exec` is marked deprecated by Apple, though it still ships. If a macOS release breaks it, the runner stops running scripts and says why.
 
 This grants no new power. An agent with Bash can already run Python with `GITLAB_TOKEN`.
@@ -144,13 +147,15 @@ Done:
 7. After the second review: a log that stops arriving part way is a failed call, a call whose argument cannot be sent is recorded, the script's process exits when the runner does, and the check refuses `match` and any private name a script defines.
 8. `scripts/gitlab_sandbox.py`: the script's process runs inside an OS sandbox on macOS and, where `bwrap` works, on Linux. Without one, the script is not run.
 
+9. After the third review (2026-12-22): the sandbox tool is found in `/usr/bin` or `/bin` only and must refuse a read before it is trusted, a run has a deadline (`--max-seconds`) and the script's process a CPU limit, CI runs the sandbox tests on macOS and fails without a sandbox, and the no-redirect rule is tested against a real redirect.
+
 Next, in this order:
 
-9. ci-red step 1 uses `list_pipeline_jobs` and `get_job_log`. These are the largest reads in the baseline.
-10. `get_merge_request`, `list_merge_requests`, `get_merge_request_diffs`.
-11. `get_project`, `list_projects`, `list_group_projects`, `get_file_contents`, `list_commits`.
-12. `scripts/token_report.py` and its tests.
-13. One eval case per benchmark task, then check the pass bar.
+10. ci-red step 1 uses `list_pipeline_jobs` and `get_job_log`. These are the largest reads in the baseline.
+11. `get_merge_request`, `list_merge_requests`, `get_merge_request_diffs`.
+12. `get_project`, `list_projects`, `list_group_projects`, `get_file_contents`, `list_commits`.
+13. `scripts/token_report.py` and its tests.
+14. One eval case per benchmark task, then check the pass bar.
 
 To add a read function: add its path pattern to `ALLOWED_PATHS`, write the function over `_list` or `_get`, add its name to `__all__`, and add tests for the URL it sends and for a refused neighbor path.
 

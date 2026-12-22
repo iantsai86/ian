@@ -30,6 +30,11 @@ inside a sandbox (`gitlab_sandbox.py`: sandbox-exec on macOS, bubblewrap on Linu
 where it cannot read your files, write, use the network or see other processes. On a
 machine with no working sandbox the script is not run at all, and no flag changes that.
 
+A run has a deadline, --max-seconds. When it passes, whether the script is still
+computing or a reply from GitLab is still arriving, the script's process is killed
+and the run is an error. That process also has the deadline as its CPU limit, so it
+cannot go on computing after this one is gone.
+
 Output is the script's printed text with control characters removed, cut at
 --max-output characters, then a ledger line and a line for each failed call or list
 that hit its limit. The token value is replaced in anything printed. Reads the token
@@ -37,8 +42,8 @@ from GITLAB_TOKEN.
 
 Exit codes: 0 complete; 3 incomplete (a call failed or was refused, a list hit its
 limit, the call cap was reached, or output was cut); 1 error (script refused, script
-raised, the script's process died, no OS sandbox on this machine, the script file
-cannot be read, bad host, bad or missing token); 2 bad usage.
+raised, the script's process died, the deadline passed, no OS sandbox on this machine,
+the script file cannot be read, bad host, bad or missing token); 2 bad usage.
 """
 from __future__ import annotations
 
@@ -48,6 +53,7 @@ import contextlib
 import inspect
 import os
 import re
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -71,7 +77,16 @@ UNSENDABLE = (
     'a time is text such as "2026-12-15T00:00:00Z"'
 )
 CHILD_EXIT_SECONDS = 5
+MAX_SECONDS = 3600
 Result = Tuple[str, Optional[str]]
+
+
+class _OutOfTime(BaseException):
+    """The run reached its deadline. Not an Exception, so no handler for a failed read takes it for one."""
+
+
+def _out_of_time(signum: int, frame: Any) -> None:
+    raise _OutOfTime
 
 
 def _attribute_problem(name: str, kind: str = "attribute") -> Optional[str]:
@@ -172,19 +187,32 @@ def _stop(process: subprocess.Popen) -> None:
         process.wait()
 
 
-def run_script(source: str, command: Sequence[str], ledger: gitlab_ro.Ledger) -> Result:
-    """Run the script with `command`, in a process that has no token, and answer its read requests from this one."""
+def run_script(source: str, command: Sequence[str], ledger: gitlab_ro.Ledger, max_seconds: int) -> Result:
+    """Run the script with `command`, in a process that has no token, and answer its read requests from this one.
+
+    The whole run gets `max_seconds`. The alarm interrupts this process wherever it is waiting, on the
+    script or on GitLab, and the script's process is then killed.
+    """
     child_end, alive = os.pipe()
     try:
         process = subprocess.Popen(
-            [*command, str(child_end)], pass_fds=[child_end],
+            [*command, str(child_end), str(max_seconds)], pass_fds=[child_end],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env={},
         )
     finally:
         os.close(child_end)
+    before = signal.signal(signal.SIGALRM, _out_of_time)
     try:
-        result = _serve(process, source, ledger)
+        try:
+            signal.alarm(max_seconds)
+            result = _serve(process, source, ledger)
+        finally:
+            signal.alarm(0)
+    except _OutOfTime:
+        process.kill()
+        result = ("", f"stopped at the {max_seconds}-second deadline: narrow the script or raise --max-seconds")
     finally:
+        signal.signal(signal.SIGALRM, before)
         _stop(process)
         os.close(alive)
     return result or ("", f"the script's process ended early (exit code {process.returncode})")
@@ -218,12 +246,15 @@ def parse_arguments(argv: Optional[Sequence[str]]) -> argparse.Namespace:
     parser.add_argument("--host", help="GitLab origin, for example https://gitlab.com")
     parser.add_argument("--max-output", type=int, default=8000, help="characters of script output to keep (default 8000)")
     parser.add_argument("--max-calls", type=int, default=500, help="GitLab requests the script may make (default 500)")
+    parser.add_argument("--max-seconds", type=int, default=25, help=f"seconds the whole run may take (default 25, at most {MAX_SECONDS})")
     parser.add_argument("--api", action="store_true", help="list the functions a script can call, then exit")
     args = parser.parse_args(argv)
     if not args.api and not (args.host and args.script):
         parser.error("--host and a script are required")
     if args.max_output < 1 or args.max_calls < 1:
         parser.error("--max-output and --max-calls must be at least 1")
+    if not 1 <= args.max_seconds <= MAX_SECONDS:
+        parser.error(f"--max-seconds must be from 1 to {MAX_SECONDS}")
     return args
 
 
@@ -281,7 +312,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except gitlab_sandbox.NoSandboxError as error:
         print(f"error: no OS sandbox to run the script in ({error}): nothing was executed")
         return 1
-    return report(run_script(source, command, ledger), ledger, args.max_output)
+    return report(run_script(source, command, ledger, args.max_seconds), ledger, args.max_output)
 
 
 if __name__ == "__main__":

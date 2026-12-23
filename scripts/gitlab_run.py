@@ -32,8 +32,9 @@ machine with no working sandbox the script is not run at all, and no flag change
 
 A run has a deadline, --max-seconds. When it passes, whether the script is still
 computing or a reply from GitLab is still arriving, the script's process is killed
-and the run is an error. That process also has the deadline as its CPU limit, so it
-cannot go on computing after this one is gone.
+and the run is an error. That process also has a CPU limit, CPU_HEADROOM_SECONDS past
+the deadline, so it cannot go on computing after this one is gone. The limit is past
+the deadline so that, while this process is alive, the deadline is what stops a script.
 
 Output is the script's printed text with control characters removed, cut at
 --max-output characters, then a ledger line and a line for each failed call or list
@@ -78,6 +79,7 @@ UNSENDABLE = (
 )
 CHILD_EXIT_SECONDS = 5
 MAX_SECONDS = 3600
+CPU_HEADROOM_SECONDS = 2
 Result = Tuple[str, Optional[str]]
 
 
@@ -196,7 +198,7 @@ def run_script(source: str, command: Sequence[str], ledger: gitlab_ro.Ledger, ma
     child_end, alive = os.pipe()
     try:
         process = subprocess.Popen(
-            [*command, str(child_end), str(max_seconds)], pass_fds=[child_end],
+            [*command, str(child_end), str(max_seconds + CPU_HEADROOM_SECONDS)], pass_fds=[child_end],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env={},
         )
     finally:

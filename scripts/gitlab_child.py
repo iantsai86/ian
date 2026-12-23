@@ -10,9 +10,10 @@ stdin. The last line sent is the script's printed text and its error, if any.
 The runner also passes the read end of a pipe it never writes to. When the runner
 ends, for any reason, that pipe closes and this process exits, so a stopped runner
 does not leave a script running. The thread that watches the pipe cannot run while
-the script is inside one long call into C, so the runner passes its deadline too,
-and this process sets it as its CPU limit. The kernel enforces that limit whatever
-the script is doing, and this process cannot raise it again.
+the script is inside one long call into C, so the runner also passes a number of
+seconds, a little more than its own deadline, and this process sets that as its CPU
+limit. The kernel enforces the limit whatever the script is doing, and this process
+cannot raise it again.
 
 The script gets a short list of builtins and filtered views of the allowed modules.
 That is a seatbelt. What a script cannot reach from here is what the design relies on:

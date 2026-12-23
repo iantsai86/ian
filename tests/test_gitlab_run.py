@@ -520,7 +520,7 @@ def test_the_script_runs_with_exactly_the_command_the_sandbox_gave(run, monkeypa
     child = str(gitlab_run.CHILD)
     assert asked == [(["-I", child], [child])]
     assert len(started) == 1 and started[0][:-2] == [sys.executable, "-B", "-I", child]
-    assert started[0][-1] == "25", "the script's process is told the default deadline"
+    assert started[0][-1] == "27", "the script's CPU limit sits past the default deadline, so the deadline is reached first"
     assert out.splitlines()[0] == "7 main" and code == 0
 
 

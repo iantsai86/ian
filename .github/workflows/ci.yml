@@ -26,7 +26,7 @@ jobs:
       - run: python -m pytest -q -rs
 
   sandbox:
-    runs-on: macos-15
+    runs-on: macos-latest
     env:
       REQUIRE_SANDBOX: "1"
     steps:

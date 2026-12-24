@@ -7,6 +7,13 @@ follows a redirect, and uses the token `configure` read from GITLAB_TOKEN. The h
 comes from the runner, not from the script. `gitlab_run.py` calls these functions in
 its own process, on behalf of a script that runs in another one.
 
+The token goes only to a host the user has listed in HOSTS_FILE, under their home
+folder: one https://host per line, with # for a comment. The home folder is the one
+the system has on record for the user. Nothing on a command line moves or adds to
+the list: not a flag, and not HOME, XDG_CONFIG_HOME or any other variable, because
+whoever writes the command writes those too. A host that is not listed is refused
+before anything is sent.
+
 The names in `__all__` are what a script can call. `configure`, `redact` and `Ledger`
 are for the runner.
 
@@ -24,10 +31,17 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+try:
+    import pwd
+except ImportError:  # not POSIX: there is no home folder on record there, so no host is allowed
+    pwd = None
 
 __all__ = ["list_pipelines", "list_pipeline_jobs", "get_job_log"]
 
+HOSTS_FILE = (".config", "ian", "gitlab_hosts")
 PROJECT = r"projects/(?!\.{1,2}/)[A-Za-z0-9_.%~-]+"
 ALLOWED_PATHS = (
     re.compile(PROJECT + r"/pipelines"),
@@ -104,6 +118,42 @@ def _parse_host(host: str) -> str:
     return f"https://{parts.netloc}"
 
 
+def _hosts_file() -> Path:
+    try:
+        return Path(pwd.getpwuid(os.getuid()).pw_dir).joinpath(*HOSTS_FILE)
+    except (AttributeError, KeyError):
+        raise GitLabReadError("this user has no home folder on record, so no list of allowed hosts") from None
+
+
+def _allowed_hosts(path: Path) -> List[str]:
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError):
+        raise GitLabReadError(f"cannot read {path}") from None
+    hosts = []
+    for number, line in enumerate(lines, start=1):
+        entry = line.split("#", 1)[0].strip()
+        if not entry:
+            continue
+        try:
+            hosts.append(_parse_host(entry).lower())
+        except GitLabReadError:
+            raise GitLabReadError(f"{path} line {number} is not a host: write it like https://gitlab.example.com") from None
+    return hosts
+
+
+def _allowed_host(host: str) -> str:
+    """The host as the user's list spells it, in lower case. The list is a file only the user's own edits change."""
+    origin, path = _parse_host(host).lower(), _hosts_file()
+    if origin not in _allowed_hosts(path):
+        raise GitLabReadError(
+            f"{origin} is not a host the user has allowed. Only the user allows one, by adding it to {path} on a line of its own"
+        )
+    return origin
+
+
 def _parse_token(token: Optional[str]) -> str:
     if not token:
         raise GitLabReadError("GITLAB_TOKEN is not set")
@@ -117,7 +167,7 @@ def _parse_token(token: Optional[str]) -> str:
 def configure(host: str, max_calls: int = 500) -> Ledger:
     """Set where reads go and start a new ledger. The token is read here, once, from GITLAB_TOKEN."""
     global _TARGET, _LEDGER
-    _TARGET = _Target(_parse_host(host), _parse_token(os.environ.get("GITLAB_TOKEN")), max_calls)
+    _TARGET = _Target(_allowed_host(host), _parse_token(os.environ.get("GITLAB_TOKEN")), max_calls)
     _LEDGER = Ledger()
     return _LEDGER
 

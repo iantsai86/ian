@@ -1,4 +1,6 @@
+import pwd
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -6,6 +8,21 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 for folder in ("scripts", "hooks"):
     sys.path.insert(0, str(ROOT / folder))
+
+
+@pytest.fixture(autouse=True)
+def home(monkeypatch, tmp_path):
+    """The home folder the system has on record for the user, for the length of one test.
+
+    Its list of allowed GitLab hosts holds the host the tests read from, and nothing else.
+    """
+    from gitlab_fakes import HOST
+
+    folder = tmp_path / "home"
+    (folder / ".config" / "ian").mkdir(parents=True)
+    (folder / ".config" / "ian" / "gitlab_hosts").write_text(HOST + "\n", encoding="utf-8")
+    monkeypatch.setattr(pwd, "getpwuid", lambda uid: types.SimpleNamespace(pw_dir=str(folder)))
+    return folder
 
 
 @pytest.fixture

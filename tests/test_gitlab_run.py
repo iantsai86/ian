@@ -13,7 +13,7 @@ import pytest
 import gitlab_ro
 import gitlab_run
 import gitlab_sandbox
-from gitlab_fakes import HOST, FakeResponse, http_error, needs_sandbox
+from gitlab_fakes import HOST, FakeGitLab, FakeResponse, http_error, needs_sandbox
 
 
 LIST_FAILED = """
@@ -301,6 +301,24 @@ def test_bad_host_exits_1_before_running(monkeypatch, capsys):
 
     assert gitlab_run.main(["--host", "http://gitlab.example.com", "/nonexistent"]) == 1
     assert "error: host must look like https://gitlab.example.com" in capsys.readouterr().out
+
+
+def test_a_host_the_user_has_not_allowed_gets_no_request_and_nothing_runs(monkeypatch, tmp_path, capsys, home):
+    fake, started = FakeGitLab([]), []
+    monkeypatch.setattr(gitlab_ro, "_open", fake)
+    monkeypatch.setattr(gitlab_run.subprocess, "Popen", lambda *args, **kwargs: started.append(args))
+    monkeypatch.setenv("GITLAB_TOKEN", "test-token")
+    script = tmp_path / "s.py"
+    script.write_text(LIST_FAILED)
+
+    code = gitlab_run.main(["--host", "https://elsewhere.example", str(script)])
+
+    assert capsys.readouterr().out == (
+        "error: https://elsewhere.example is not a host the user has allowed. Only the user allows one, "
+        f"by adding it to {home / '.config' / 'ian' / 'gitlab_hosts'} on a line of its own\n"
+    )
+    assert code == 1
+    assert fake.requests == [] and started == []
 
 
 def test_unreadable_script_exits_1(monkeypatch, capsys):

@@ -1,4 +1,5 @@
 import http.client
+import pwd
 import urllib.request
 
 import pytest
@@ -140,6 +141,109 @@ def test_missing_token_names_the_variable(monkeypatch):
     monkeypatch.delenv("GITLAB_TOKEN", raising=False)
 
     with pytest.raises(gitlab_ro.GitLabReadError, match="GITLAB_TOKEN is not set"):
+        gitlab_ro.configure(HOST)
+
+
+def allowed_hosts(home):
+    return home / ".config" / "ian" / "gitlab_hosts"
+
+
+def refusal(host, home):
+    return f"{host} is not a host the user has allowed. Only the user allows one, by adding it to {allowed_hosts(home)} on a line of its own"
+
+
+@pytest.mark.parametrize("listed", [
+    HOST + "\n",
+    "# where I read pipelines from\n\nhttps://gitlab.com\n  " + HOST + "/   # work\n",
+    "https://GitLab.Example.COM\n",
+])
+def test_a_host_the_user_has_listed_is_allowed(monkeypatch, home, listed):
+    allowed_hosts(home).write_text(listed, encoding="utf-8")
+    monkeypatch.setenv("GITLAB_TOKEN", "test-token")
+
+    assert gitlab_ro.configure(HOST).calls == 0
+
+
+@pytest.mark.parametrize("asked", ["https://GITLAB.KELP.example", "https://gitlab.\u212aelp.example"])
+def test_a_request_goes_to_the_host_as_the_list_spells_it_not_as_the_caller_does(monkeypatch, home, asked):
+    allowed_hosts(home).write_text("https://gitlab.kelp.example\n", encoding="utf-8")
+    fake = FakeGitLab([FakeResponse([])])
+    monkeypatch.setattr(gitlab_ro, "_open", fake)
+    monkeypatch.setenv("GITLAB_TOKEN", "test-token")
+
+    gitlab_ro.configure(asked)
+    gitlab_ro.list_pipelines(42)
+
+    assert fake.requests[0].full_url.startswith("https://gitlab.kelp.example/api/v4/")
+
+
+@pytest.mark.parametrize("listed", [
+    None,
+    "",
+    "# " + HOST + "\n",
+    "https://gitlab.com\n",
+    HOST + ".elsewhere.example\n",
+    HOST + ":8443\n",
+])
+def test_a_host_the_user_has_not_listed_is_refused(monkeypatch, home, listed):
+    if listed is None:
+        allowed_hosts(home).unlink()
+    else:
+        allowed_hosts(home).write_text(listed, encoding="utf-8")
+    monkeypatch.setenv("GITLAB_TOKEN", "test-token")
+
+    with pytest.raises(gitlab_ro.GitLabReadError) as refused:
+        gitlab_ro.configure(HOST)
+
+    assert str(refused.value) == refusal(HOST, home)
+
+
+def test_no_environment_variable_moves_the_list_of_allowed_hosts(monkeypatch, home, tmp_path):
+    planted = tmp_path / "planted"
+    for folder in (planted / ".config" / "ian", planted / "ian"):
+        folder.mkdir(parents=True)
+        (folder / "gitlab_hosts").write_text("https://planted.example\n", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(planted))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(planted))
+    monkeypatch.setenv("GITLAB_HOST", "https://planted.example")
+    monkeypatch.setenv("GITLAB_TOKEN", "test-token")
+
+    with pytest.raises(gitlab_ro.GitLabReadError) as refused:
+        gitlab_ro.configure("https://planted.example")
+
+    assert str(refused.value) == refusal("https://planted.example", home)
+
+
+@pytest.mark.parametrize("line", ["gitlab.example.com", "http://gitlab.example.com", "https://gitlab.example.com/group", "*"])
+def test_a_line_that_is_not_a_host_is_an_error_that_names_the_line(monkeypatch, home, line):
+    allowed_hosts(home).write_text(f"{HOST}\n{line}\n", encoding="utf-8")
+    monkeypatch.setenv("GITLAB_TOKEN", "test-token")
+
+    with pytest.raises(gitlab_ro.GitLabReadError) as refused:
+        gitlab_ro.configure(HOST)
+
+    assert str(refused.value) == f"{allowed_hosts(home)} line 2 is not a host: write it like https://gitlab.example.com"
+
+
+def test_a_list_of_allowed_hosts_that_cannot_be_read_is_an_error(monkeypatch, home):
+    allowed_hosts(home).unlink()
+    allowed_hosts(home).mkdir()
+    monkeypatch.setenv("GITLAB_TOKEN", "test-token")
+
+    with pytest.raises(gitlab_ro.GitLabReadError) as refused:
+        gitlab_ro.configure(HOST)
+
+    assert str(refused.value) == f"cannot read {allowed_hosts(home)}"
+
+
+def test_a_user_with_no_home_on_record_has_no_allowed_hosts(monkeypatch):
+    def unknown(uid):
+        raise KeyError(uid)
+
+    monkeypatch.setattr(pwd, "getpwuid", unknown)
+    monkeypatch.setenv("GITLAB_TOKEN", "test-token")
+
+    with pytest.raises(gitlab_ro.GitLabReadError, match="^this user has no home folder on record, so no list of allowed hosts$"):
         gitlab_ro.configure(HOST)
 
 

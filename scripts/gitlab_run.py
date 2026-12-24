@@ -36,6 +36,10 @@ and the run is an error. That process also has a CPU limit, CPU_HEADROOM_SECONDS
 the deadline, so it cannot go on computing after this one is gone. The limit is past
 the deadline so that, while this process is alive, the deadline is what stops a script.
 
+The token goes only to a host the user has listed in ~/.config/ian/gitlab_hosts, one
+https://host per line. No flag and no environment variable moves or adds to that
+list. A --host that is not on it is refused before anything is sent or run.
+
 Output is the script's printed text with control characters removed, cut at
 --max-output characters, then a ledger line and a line for each failed call or list
 that hit its limit. The token value is replaced in anything printed. Reads the token
@@ -44,7 +48,7 @@ from GITLAB_TOKEN.
 Exit codes: 0 complete; 3 incomplete (a call failed or was refused, a list hit its
 limit, the call cap was reached, or output was cut); 1 error (script refused, script
 raised, the script's process died, the deadline passed, no OS sandbox on this machine,
-the script file cannot be read, bad host, bad or missing token); 2 bad usage.
+the script file cannot be read, bad host, a host the user has not allowed, bad or missing token); 2 bad usage.
 """
 from __future__ import annotations
 
@@ -245,7 +249,7 @@ def read_script(path: str) -> str:
 def parse_arguments(argv: Optional[Sequence[str]]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run a read-only GitLab script and print only what it prints.")
     parser.add_argument("script", nargs="?", help="path to the script, or - for stdin")
-    parser.add_argument("--host", help="GitLab origin, for example https://gitlab.com")
+    parser.add_argument("--host", help="GitLab origin, for example https://gitlab.com. It must be listed in ~/.config/ian/gitlab_hosts")
     parser.add_argument("--max-output", type=int, default=8000, help="characters of script output to keep (default 8000)")
     parser.add_argument("--max-calls", type=int, default=500, help="GitLab requests the script may make (default 500)")
     parser.add_argument("--max-seconds", type=int, default=25, help=f"seconds the whole run may take (default 25, at most {MAX_SECONDS})")

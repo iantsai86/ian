@@ -102,14 +102,15 @@ def is_running(pid):
 
 
 SCRIPTS = str(Path(gitlab_run.__file__).parent)
-AS_A_PLAIN_PROCESS = (
-    "import sys, gitlab_run, gitlab_sandbox; "
-    "gitlab_sandbox.contained = lambda arguments, readable: [sys.executable, *arguments]; "
-    "sys.exit(gitlab_run.main(sys.argv[1:]))"
+WITH_THE_HOME_OF_THE_TEST = (
+    "import os, pwd, sys, types, gitlab_run, gitlab_sandbox; "
+    "pwd.getpwuid = lambda uid: types.SimpleNamespace(pw_dir=os.environ['HOME_OF_THE_TEST']); "
 )
+WITHOUT_A_SANDBOX = "gitlab_sandbox.contained = lambda arguments, readable: [sys.executable, *arguments]; "
+RUN = "sys.exit(gitlab_run.main(sys.argv[1:]))"
 RUNNERS = {
-    "plain process": [sys.executable, "-c", AS_A_PLAIN_PROCESS],
-    "sandbox": [sys.executable, str(Path(gitlab_run.__file__))],
+    "plain process": [sys.executable, "-c", WITH_THE_HOME_OF_THE_TEST + WITHOUT_A_SANDBOX + RUN],
+    "sandbox": [sys.executable, "-c", WITH_THE_HOME_OF_THE_TEST + RUN],
 }
 
 
@@ -122,12 +123,12 @@ BUSY = {
 @pytest.mark.parametrize("name", ["SIGTERM", "SIGINT", "SIGKILL"])
 @pytest.mark.parametrize("busy_in", list(BUSY))
 @pytest.mark.parametrize("runs_in", ["plain process", pytest.param("sandbox", marks=needs_sandbox)])
-def test_a_runner_that_is_stopped_does_not_leave_the_script_process_running(tmp_path, runs_in, busy_in, name):
+def test_a_runner_that_is_stopped_does_not_leave_the_script_process_running(tmp_path, home, runs_in, busy_in, name):
     script = tmp_path / "spin.py"
     script.write_text(BUSY[busy_in], encoding="utf-8")
     runner = subprocess.Popen(
         [*RUNNERS[runs_in], "--host", HOST, "--max-seconds", "3", str(script)],
-        env={"PATH": "/usr/bin:/bin", "GITLAB_TOKEN": "test-token", "PYTHONPATH": SCRIPTS},
+        env={"PATH": "/usr/bin:/bin", "GITLAB_TOKEN": "test-token", "PYTHONPATH": SCRIPTS, "HOME_OF_THE_TEST": str(home)},
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     child = None

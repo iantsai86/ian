@@ -321,6 +321,62 @@ def test_a_host_the_user_has_not_allowed_gets_no_request_and_nothing_runs(monkey
     assert fake.requests == [] and started == []
 
 
+NEEDS_DASH_E = (
+    "error: start the runner as python3 -E gitlab_run.py. Without -E, Python reads PYTHONPATH, PYTHONHOME "
+    "and other variables before the runner starts, and they can change the code that runs and what the "
+    "sandbox lets the script read\n"
+)
+
+
+def test_a_runner_started_without_dash_e_is_bad_usage_and_nothing_runs(tmp_path):
+    script = tmp_path / "s.py"
+    script.write_text("print('the script ran')\n")
+
+    done = subprocess.run(
+        [sys.executable, gitlab_run.__file__, "--host", HOST, str(script)],
+        env={"GITLAB_TOKEN": "test-token"}, capture_output=True, text=True, timeout=60,
+    )
+
+    assert (done.returncode, done.stdout, done.stderr) == (2, "", NEEDS_DASH_E)
+
+
+def test_a_runner_started_with_dash_e_starts():
+    done = subprocess.run([sys.executable, "-E", gitlab_run.__file__, "--api"], env={}, capture_output=True, text=True, timeout=60)
+
+    assert (done.returncode, done.stderr) == (0, "")
+    assert done.stdout.startswith("list_pipelines(")
+
+
+class StdinThatNeverEnds:
+    """A stdin whose writer never closes it. It gives up after five seconds, so that without a deadline a test fails instead of hanging."""
+
+    def read(self):
+        time.sleep(5)
+        return ""
+
+
+def a_sandbox_test_that_never_ends(arguments, readable):
+    time.sleep(5)
+    raise gitlab_sandbox.NoSandboxError("the test stopped waiting")
+
+
+@pytest.mark.parametrize("script", ["-", "script.py"], ids=["reading the script", "testing the sandbox"])
+def test_a_start_that_never_finishes_is_stopped_at_the_deadline(monkeypatch, tmp_path, capsys, script):
+    (tmp_path / "script.py").write_text("print('the script ran')\n")
+    started = []
+    monkeypatch.setattr(sys, "stdin", StdinThatNeverEnds())
+    monkeypatch.setattr(gitlab_sandbox, "contained", a_sandbox_test_that_never_ends)
+    monkeypatch.setattr(gitlab_run.subprocess, "Popen", lambda *args, **kwargs: started.append(args))
+    monkeypatch.setenv("GITLAB_TOKEN", "test-token")
+    began = time.monotonic()
+
+    code = gitlab_run.main(["--host", HOST, "--max-seconds", "1", script if script == "-" else str(tmp_path / script)])
+
+    assert capsys.readouterr().out == "error: stopped at the 1-second deadline before the script started: nothing was executed\n"
+    assert code == 1 and started == []
+    assert time.monotonic() - began < 3
+
+
 def test_unreadable_script_exits_1(monkeypatch, capsys):
     monkeypatch.setenv("GITLAB_TOKEN", "test-token")
 

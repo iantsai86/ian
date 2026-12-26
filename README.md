@@ -51,7 +51,7 @@ You can also call the method skills directly:
 To read from GitLab, the agent writes a short script against a read-only library and runs it. The script does the looping and filtering, so the raw API replies never enter the agent's context. Only what the script prints comes back, with a ledger.
 
 ```text
-python3 scripts/gitlab_run.py --host https://gitlab.com - <<'EOF'
+python3 -E scripts/gitlab_run.py --host https://gitlab.com - <<'EOF'
 from gitlab_ro import list_pipelines
 for p in list_pipelines("group/project", status="failed", updated_after="2026-12-01T00:00:00Z"):
     print(p["id"], p["ref"], p["sha"][:8], p["source"])
@@ -61,7 +61,7 @@ EOF
 -- ledger: 1 GET, 0 failed, 0 lists cut short, fetched 743 B, printed 108 B of 8.0 KB cap
 ```
 
-The library covers `list_pipelines`, `list_pipeline_jobs` and `get_job_log` so far. It needs `GITLAB_TOKEN` and sends only GET requests, and only to a host you have listed in `~/.config/ian/gitlab_hosts`, one `https://host` per line. You write that file; the agent does not, and no flag or environment variable stands in for it. The script runs in its own process, which does not get the token. That process is started inside an OS sandbox (`sandbox-exec` on macOS, `bwrap` on Linux), so it cannot read your files or use the network. On a machine with no working sandbox the script is not run. A run that passes `--max-seconds` (default 25) is stopped. The [design](docs/designs/gitlab-code-driven-reads.md) has the rules, the measurements, and what comes next.
+The library covers `list_pipelines`, `list_pipeline_jobs` and `get_job_log` so far. It needs `GITLAB_TOKEN` and sends only GET requests, and only to a host you have listed in `~/.config/ian/gitlab_hosts`, one `https://host` per line. You write that file; the agent does not, and no flag or environment variable stands in for it. The runner refuses to start without Python's `-E`, which keeps `PYTHON*` variables from changing what it runs. The script runs in its own process, which does not get the token. That process is started inside an OS sandbox (`sandbox-exec` on macOS, `bwrap` on Linux), so it cannot read your files or use the network. On a machine with no working sandbox the script is not run. A run that passes `--max-seconds` (default 25) is stopped. The [design](docs/designs/gitlab-code-driven-reads.md) has the rules, the measurements, and what comes next.
 
 ## Playbooks
 

@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """Run a short script against the read-only `gitlab_ro` library and print only what it prints.
 
-  gitlab_run.py --host https://gitlab.example.com script.py
-  gitlab_run.py --host https://gitlab.example.com - <<'EOF'
+  python3 -E gitlab_run.py --host https://gitlab.example.com script.py
+  python3 -E gitlab_run.py --host https://gitlab.example.com - <<'EOF'
   from gitlab_ro import list_pipelines
   for p in list_pipelines("group/project", status="failed"):
       print(p["id"], p["ref"], p["sha"][:8])
   EOF
-  gitlab_run.py --api          list the functions a script can call
+  python3 -E gitlab_run.py --api          list the functions a script can call
+
+It must be started with -E, and refuses otherwise. Without it, Python reads
+PYTHONPATH, PYTHONHOME and other variables before the first line here runs, and they
+can change the code that runs and what the sandbox lets the script read.
 
 The script runs in a second process, `gitlab_child.py`, started with an empty
 environment. That process has no token. This one keeps the token, makes every GET
@@ -30,9 +34,10 @@ inside a sandbox (`gitlab_sandbox.py`: sandbox-exec on macOS, bubblewrap on Linu
 where it cannot read your files, write, use the network or see other processes. On a
 machine with no working sandbox the script is not run at all, and no flag changes that.
 
-A run has a deadline, --max-seconds. When it passes, whether the script is still
-computing or a reply from GitLab is still arriving, the script's process is killed
-and the run is an error. That process also has a CPU limit, CPU_HEADROOM_SECONDS past
+A run has a deadline, --max-seconds, counted from the start: reading the hosts list
+and the script, the check and the sandbox test all count against it. When it passes,
+whether the script is still computing or a reply from GitLab is still arriving, the
+script's process is killed and the run is an error. That process also has a CPU limit, CPU_HEADROOM_SECONDS past
 the deadline, so it cannot go on computing after this one is gone. The limit is past
 the deadline so that, while this process is alive, the deadline is what stops a script.
 
@@ -48,7 +53,8 @@ from GITLAB_TOKEN.
 Exit codes: 0 complete; 3 incomplete (a call failed or was refused, a list hit its
 limit, the call cap was reached, or output was cut); 1 error (script refused, script
 raised, the script's process died, the deadline passed, no OS sandbox on this machine,
-the script file cannot be read, bad host, a host the user has not allowed, bad or missing token); 2 bad usage.
+the script file cannot be read, bad host, a host the user has not allowed, bad or missing token); 2 bad usage,
+including a start without -E.
 """
 from __future__ import annotations
 
@@ -84,6 +90,11 @@ UNSENDABLE = (
 CHILD_EXIT_SECONDS = 5
 MAX_SECONDS = 3600
 CPU_HEADROOM_SECONDS = 2
+NEEDS_DASH_E = (
+    "error: start the runner as python3 -E gitlab_run.py. Without -E, Python reads PYTHONPATH, PYTHONHOME "
+    "and other variables before the runner starts, and they can change the code that runs and what the "
+    "sandbox lets the script read"
+)
 Result = Tuple[str, Optional[str]]
 
 
@@ -196,30 +207,31 @@ def _stop(process: subprocess.Popen) -> None:
 def run_script(source: str, command: Sequence[str], ledger: gitlab_ro.Ledger, max_seconds: int) -> Result:
     """Run the script with `command`, in a process that has no token, and answer its read requests from this one.
 
-    The whole run gets `max_seconds`. The alarm interrupts this process wherever it is waiting, on the
-    script or on GitLab, and the script's process is then killed.
+    The caller has set the alarm for the deadline, `max_seconds` from the start of the run. It interrupts
+    this process wherever it is waiting, on the script or on GitLab, and the script's process is then
+    killed. The alarm is cancelled here once the script has finished.
     """
     child_end, alive = os.pipe()
-    try:
-        process = subprocess.Popen(
-            [*command, str(child_end), str(max_seconds + CPU_HEADROOM_SECONDS)], pass_fds=[child_end],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env={},
-        )
-    finally:
-        os.close(child_end)
-    before = signal.signal(signal.SIGALRM, _out_of_time)
+    process: Optional[subprocess.Popen] = None
     try:
         try:
-            signal.alarm(max_seconds)
+            process = subprocess.Popen(
+                [*command, str(child_end), str(max_seconds + CPU_HEADROOM_SECONDS)], pass_fds=[child_end],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env={},
+            )
+        finally:
+            os.close(child_end)
+        try:
             result = _serve(process, source, ledger)
         finally:
             signal.alarm(0)
     except _OutOfTime:
-        process.kill()
+        if process is not None:
+            process.kill()
         result = ("", f"stopped at the {max_seconds}-second deadline: narrow the script or raise --max-seconds")
     finally:
-        signal.signal(signal.SIGALRM, before)
-        _stop(process)
+        if process is not None:
+            _stop(process)
         os.close(alive)
     return result or ("", f"the script's process ended early (exit code {process.returncode})")
 
@@ -298,6 +310,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.api:
         print(api())
         return 0
+    before = signal.signal(signal.SIGALRM, _out_of_time)
+    signal.alarm(args.max_seconds)
+    try:
+        return _run(args)
+    except _OutOfTime:
+        print(f"error: stopped at the {args.max_seconds}-second deadline before the script started: nothing was executed")
+        return 1
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, before)
+
+
+def _run(args: argparse.Namespace) -> int:
+    """Everything from reading the list of hosts to the report. The deadline is already set."""
     try:
         ledger = gitlab_ro.configure(args.host, args.max_calls)
         source = read_script(args.script)
@@ -322,4 +348,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 
 if __name__ == "__main__":
+    if not sys.flags.ignore_environment:
+        print(NEEDS_DASH_E, file=sys.stderr)
+        sys.exit(2)
     sys.exit(main())

@@ -6,9 +6,11 @@ past it. A sandbox is enforced by the kernel on the whole process, whatever code
 runs. Inside one, a process can compute and use the pipes it was started with. It
 cannot read your files, write a file, use the network, or see another process.
 
-  macOS   sandbox-exec, with a profile that denies everything and then allows reading
-          the Python install. Starting another program and signalling another process
-          are denied too.
+  macOS   sandbox-exec, with a profile that denies everything, then adds Apple's base
+          rules (system.sb) and reading the Python install. The base rules let it read
+          some system files, such as /etc/passwd, and any file's size and dates, but
+          not a file in a home folder or a temporary folder. Starting another program
+          and signalling another process are denied.
   Linux   bubblewrap (bwrap), when it is installed: new namespaces in which only
           LINUX_SYSTEM_PATHS, the Python install and the files named are visible,
           read-only, plus a fresh /dev. A program under /usr can still be started,

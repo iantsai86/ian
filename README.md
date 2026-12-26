@@ -118,11 +118,13 @@ tests/            pytest for every script and the hook
 ## Develop
 
 ```bash
-python3 -m pytest -q
+REQUIRE_SANDBOX=1 python3 -m pytest -q -rs
 python3 scripts/check_skills.py
 python3 scripts/check_shell.py hooks scripts tests
 claude plugin validate .
 ```
+
+`REQUIRE_SANDBOX=1` makes the sandbox tests fail on a machine with no working sandbox, where they would otherwise skip. CI runs them on Linux only, so run the first line on a Mac before you push a change to the `gitlab_*` scripts.
 
 ### Evals
 
